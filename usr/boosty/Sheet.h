@@ -38,6 +38,7 @@ struct Question {
     WeakPtr<Chooser> files { };
     bool isOfPage { false }; // the page asks, and can be told that it asks too much
     bool outlivesPage { false }; // it is about something that does not go with the page
+    uint64_t downloadNumber { 0 }; // stable while the question changes tabs
     bool isEarlierFile() const { return outlivesPage && !isOfPage; }
     void pageEnded(bool maySilenceFiles) { isOfPage = false; maySilence = maySilenceFiles; }
 };

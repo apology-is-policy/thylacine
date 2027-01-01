@@ -176,7 +176,7 @@ void Window::fileComes(Tab& tab, WKDownloadRef download)
                 closeTab(index, asker);
         });
     }
-    auto taken = m_files.take(download, asker, [this](uint64_t owner, bool samePage, const String& address, Question&& question) {
+    auto taken = m_files.take(download, asker, tab, [this](uint64_t owner, bool samePage, const String& address, Question&& question) {
         auto index = indexOf(owner);
         if (index == notFound)
             return question.answer({ });
@@ -196,6 +196,8 @@ void Window::fileComes(Tab& tab, WKDownloadRef download)
             auto& tab = *m_tabs[index];
             if (taken == Downloads::Taken::PageFull)
                 return tab.tellOfFile("Four files of this page are waiting already, so Boosty has refused one more."_s);
+            if (taken == Downloads::Taken::EarlierFull)
+                return tab.tellOfFile("Four files of earlier pages are waiting already, so Boosty has refused one more."_s);
             if (taken == Downloads::Taken::TabFull)
                 return tab.tellOfFile("Eight files are waiting in this tab, so Boosty has refused one more."_s);
             tab.tellOfFile("64 files are waiting in this window, so Boosty has refused one more."_s);
@@ -205,19 +207,19 @@ void Window::fileComes(Tab& tab, WKDownloadRef download)
 
 static constexpr auto serverLeftBehind = "The page has gone, and its file with it: its server had not answered yet."_s;
 
-void Window::pageEnded(Tab& tab)
+void Window::pageEnded(Tab& tab, bool makeRoom)
 {
-    if (m_files.pageEnded(tab.number()))
+    if (m_files.pageEnded(tab.number(), tab.pageSite(), makeRoom))
         tab.tellOfFile(serverLeftBehind);
 }
 
-void Window::filesChanged(uint64_t tab, bool lost)
+void Window::filesChanged(uint64_t tab, const String& notice)
 {
     if (auto index = tab ? indexOf(tab) : notFound; index != notFound) {
         if (!m_files.waitingFromEarlierPages(tab))
             m_tabs[index]->earlierFilesEnded();
-        if (lost)
-            m_tabs[index]->tellOfFile("A file did not come: its server broke off."_s);
+        if (!notice.isEmpty())
+            m_tabs[index]->tellOfFile(notice);
     }
     if (!m_files.onTheirWay())
         m_isToldOfFiles = false;
@@ -241,6 +243,11 @@ void Window::showTab(size_t index)
 
 void Window::bringToFront(size_t index)
 {
+    // When closeTab has already removed the front tab, its old index
+    // can name a different one. Only the owner may take its notice back.
+    if (index != m_current && m_fileNoticeTab && current() && current()->number() == m_fileNoticeTab
+        && (!m_fileNoticeShownAt || MonotonicTime::now() - *m_fileNoticeShownAt < 500_ms))
+        current()->keepFileNotice(m_notice);
     setNotice({ });
     m_current = index;
     if (auto* sheet = m_tabs[index]->sheet())
@@ -347,11 +354,11 @@ void Window::tabAsksToClose(Tab& tab)
         bool wasInFront = index == m_current;
         auto notice = closing.takeFileNotice();
         // Take the notice on screen as well, even if the tab stays and only its page goes.
-        if (wasInFront && m_noticeUntil == Until::UserActsEvenAfterClose) {
+        if (wasInFront && m_fileNoticeTab == number) {
             notice = m_notice;
             setNotice({ });
         }
-        if (m_files.pageEnded(number))
+        if (m_files.pageEnded(number, closing.pageSite(), true))
             notice = serverLeftBehind;
         // A close can clear the notice and remove the tab. Deliver the
         // last file notice to the tab that takes its place or its files.
@@ -361,7 +368,7 @@ void Window::tabAsksToClose(Tab& tab)
                 return;
             if (auto at = indexOf(recipient); at != notFound)
                 m_tabs[at]->tellOfFile(notice);
-            else if (wasInFront && current())
+            else if (current())
                 current()->tellOfFile(notice);
         });
         auto waiting = m_files.waitingFor(number);
@@ -1739,13 +1746,15 @@ void Window::keepCaretInField()
 
 void Window::setNotice(const String& words, Until until)
 {
-    m_noticeUntil = until;
     if (words.isEmpty() && m_notice.isEmpty())
         return;
     if (!words.isEmpty() && m_isMenuOfPage)
         closeMenu();
     damage(noticeRect());
     m_notice = oneLine(words);
+    m_noticeUntil = until;
+    m_fileNoticeTab = until == Until::UserActsEvenAfterClose && current() ? current()->number() : 0;
+    m_fileNoticeShownAt = std::nullopt;
     damage(noticeRect());
     // What stands below it has moved.
     damageSheet();
@@ -1844,7 +1853,7 @@ void Window::paint()
     if (rects.size() > most)
         rects = Vector<IntRect> { m_damage.bounds() };
     m_damage = { };
-    bool isSheetShown = false, isMenuShown = false, areFilesShown = false;
+    bool isSheetShown = false, isMenuShown = false, areFilesShown = false, isNoticeShown = false;
 
     for (auto& rect : rects) {
         Ink ink { m_picture, rect };
@@ -1868,8 +1877,10 @@ void Window::paint()
         }
         if (rect.intersects(finderRect()))
             m_finder->paint(ink, m_colors, m_isActive && !m_isEditing);
-        if (rect.intersects(noticeRect()))
+        if (rect.intersects(noticeRect())) {
             paintNotice(ink);
+            isNoticeShown = true;
+        }
         if (m_menu && rect.intersects(m_menu->rect())) {
             m_menu->paint(ink, m_colors);
             isMenuShown = true;
@@ -1879,6 +1890,8 @@ void Window::paint()
         m_paintedDrag = emptyString();
     m_picture = { };
     m_screen->show(rects);
+    if (isNoticeShown && m_fileNoticeTab && !m_fileNoticeShownAt)
+        m_fileNoticeShownAt = MonotonicTime::now();
     if (areFilesShown)
         m_files.wasShown(sheetRect(), finderRect(), noticeRect(), m_menu ? m_menu->rect() : IntRect { });
     if (isSheetShown)

@@ -3449,6 +3449,24 @@ tabs 1
 notice A file did not come: its server broke off.
 saves
 STEPS
+# Who opened it has gone by then: the word goes to the tab that its user looks at.
+run saves-fails-orphan "$evil/act?window.open('/page?late,a=document.createElement(%22a%22);a.download=%22%22;a.href=%22/gone?4000%22;onload=()=>a.click();setTimeout(close,6500)')" <<'STEPS'
+title ready
+click 600 300
+title late
+key 20 20 2
+title New page
+key 2 49 2
+title ready
+key 17 23 2
+title late
+key 3 50 2
+title New page
+notice!
+tabs 1
+notice A file did not come: its server broke off.
+saves
+STEPS
 # Whoever only passes by has not read it.
 run saves-fails-passing "$evil/page?alone,$alone'/gone?3000';onload=()=>a.click()" <<'STEPS'
 title alone
@@ -5131,7 +5149,7 @@ saved saves-dead
 saved saves-most "f1 1" "f2 1" "f3 1" "f4 1" "f1 (2) 1"
 saved saves-far "far.txt 17000"; saved saves-far-held "far.txt 17000"; saved saves-no-lock "flush.txt 17000"
 saved saves-worker-cross; saved saves-short-worker-middle; saved saves-worker-kept; saved saves-worker-ends; saved saves-worker-asked-ends; saved saves-ninth; saved saves-visits "mine.txt 17000"; saved saves-silence-others "export.txt 17000"
-saved saves-silence-stands "invoice.txt 17000"; saved saves-silence-moves; saved saves-fails-shuts; saved saves-fails-shuts-behind; saved saves-fails-passing; saved saves-cross-list; saved saves-cross-unpainted; saved saves-anew "two.txt 17000"; saved late-data "made.txt 17000"
+saved saves-silence-stands "invoice.txt 17000"; saved saves-silence-moves; saved saves-fails-shuts; saved saves-fails-shuts-behind; saved saves-fails-orphan; saved saves-fails-passing; saved saves-cross-list; saved saves-cross-unpainted; saved saves-anew "two.txt 17000"; saved late-data "made.txt 17000"
 saved saves-secure "whole.txt 17000"; saved saves-open "whole.txt 17000"; saved saves-worker-asked; saved saves-worker-asked-left; saved saves-worker-left; saved saves-worker-killed; saved saves-worker-ahead "made.txt 17000"
 saved saves-fails; saved saves-fails-behind; saved saves-gives-way "mine.txt 17000"; saved saves-eight; saved saves-silence; saved saves-silence-page "mine.txt 17000"; saved saves-shuts-room "late.txt 17000"
 saved saves-goes "left.txt 17000"
