@@ -38,6 +38,12 @@ def tree(out):
 # Each mutant must build and fail the named test. A syntax error, timeout
 # or unrelated test failure is not evidence that the regression was caught.
 MUTANTS = [
+    ('write-back-probe', 'if probe.last < start.last {', 'if false {',
+     'owner::write_probe_cannot_predate_owner'),
+    ('write-saturate-dwell', '.checked_add(MIN_READ_NS)\n        .ok_or("write clock overflow")?',
+     '.saturating_add(MIN_READ_NS)', 'owner::write_dwell_deadline_must_fit'),
+    ('write-reject-last-dwell', '.checked_add(MIN_READ_NS)', '.checked_add(MIN_READ_NS + 1)',
+     'owner::write_dwell_deadline_must_fit'),
     ('write-stale-publication', 'last < checked || last - checked >= CHECK_NS', 'last < checked',
      'owner::write_publication_checks_answer_age'),
     ('write-back-publication', 'last < checked || last - checked >= CHECK_NS',

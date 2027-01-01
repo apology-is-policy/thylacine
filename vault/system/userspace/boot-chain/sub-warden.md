@@ -91,8 +91,12 @@ WRITE. The age must be nonnegative and strictly below two seconds.
 The ordinary watch accepts equal adjacent timestamps but an idle wait
 must advance the clock. The host transcript moves the clock after
 the answer timestamp, between watch samples and across one idle wait.
-Each refusal checks the diagnostic, the server stop and the absence of
-an unauthorized report. See the round 69 checks in BOARD-CARD-WARDEN.
+Before starting cardfs, reject a probe clock sample older than the
+last owner startup sample. After the first SAME, require that the
+30-second interval fit in the clock before publishing STAYING. A
+deadline exactly at `u64::MAX` fits. Each refusal checks the diagnostic,
+cleanup of the children already started and the absence of an
+unauthorized report. See the clock checks in BOARD-CARD-WARDEN.
 
 ## Writable QEMU rehearsal with an owner (2026-12-29)
 
