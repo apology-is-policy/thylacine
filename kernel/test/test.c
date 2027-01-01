@@ -1469,6 +1469,8 @@ struct test_case g_tests[] = {
                                        test_sched_a_look_in_time_keeps_when_a_cpu_came_late, false, NULL },
     { "scheduler.a_long_sleep_may_end_later",
                                        test_sched_a_long_sleep_may_end_later, false, NULL },
+    { "scheduler.a_tick_has_no_timer_to_allow_for",
+                                       test_sched_a_tick_has_no_timer_to_allow_for, false, NULL },
     { "scheduler.a_waker_stopped_at_its_call_holds_up_nobody",
                                        test_sched_a_waker_stopped_at_its_call_holds_up_nobody, false, NULL },
     { "scheduler.a_handler_calls_under_an_interrupted_lock",
@@ -1661,6 +1663,7 @@ struct test_case g_tests[] = {
     { "tickless.target_cnt",           test_tickless_target_cnt,           false, NULL },
     { "tickless.idle_depth",           test_tickless_idle_depth,           false, NULL },
     { "tickless.coarse_timer",         test_tickless_coarse_timer,         false, NULL },
+    { "tickless.a_doubt_ends",         test_tickless_a_doubt_ends,         false, NULL },
     { "tickless.idle_cpu_sleeps_longer",
                                        test_tickless_idle_cpu_sleeps_longer, false, NULL },
     { "tickless.idle_time_of_a_park",  test_tickless_idle_time_of_a_park,  false, NULL },
@@ -6055,16 +6058,22 @@ void test_soft_warn(const char *msg) {
 }
 
 // fail_msg is a borrowed pointer the runner prints as soon as the test
-// returns, so one buffer serves every composed failure. A skip line is
+// returns, and the first failure's is the one (test_fail): a later one is
+// composed beside it. A skip line is
 // composed whole and emitted by one uart_puts, so this CPU's own output cannot
 // split it; uart_puts takes no console lock, so a peer CPU printing at that
 // instant still can, and tools/test.sh's tally reconcile turns a torn line into
 // a red, never a pass. It has a buffer of its own.
-static char g_composed_fail_msg[160];
+static char g_composed_fail_msg[2][160];
 static char g_skip_line[160];
 static bool g_test_skipped;     // the running test's configuration lacks what it needs
 
 struct composer { char *buf; u32 cap, len; };
+
+static struct composer failure(void) {
+    struct composer c = { g_composed_fail_msg[current_test && current_test->failed], sizeof(g_composed_fail_msg[0]), 0 };
+    return c;
+}
 
 static void compose(struct composer *c, const char *s) {
     while (s && *s && c->len + 1 < c->cap) c->buf[c->len++] = *s++;
@@ -6117,10 +6126,10 @@ int test_image_lookup(const char *path, const char *key, const void **blob, size
     const void *key_blob = NULL;
     size_t key_size = 0;
     if (devramfs_lookup(key, &key_blob, &key_size) == 0) {
-        struct composer c = { g_composed_fail_msg, sizeof(g_composed_fail_msg), 0 };
+        struct composer c = failure();
         compose(&c, "an image that carries /"); compose(&c, key);
         compose(&c, " carries /"); compose(&c, path);
-        test_fail(g_composed_fail_msg);
+        test_fail(c.buf);
         return -1;
     }
     skip_with("/", path, " not in ramfs, and neither is /", key);
@@ -6293,18 +6302,18 @@ static void test_harness_scratch_held_while_a_child_may_read(void) {
 
 bool test_requires(bool present, const char *token, u32 nth, bool exact, const char *absent) {
     u32 declared = dtb_bootargs_count(token);
-    struct composer c = { g_composed_fail_msg, sizeof(g_composed_fail_msg), 0 };
+    struct composer c = failure();
     if (present) {
         if (!exact || declared > nth) return true;
         compose(&c, token); compose_instances(&c, nth);
         compose(&c, " is attached, but the launcher did not declare it");
-        test_fail(g_composed_fail_msg);
+        test_fail(c.buf);
         return false;
     }
     if (declared > nth) {
         compose(&c, "the launcher declared "); compose(&c, token); compose_instances(&c, nth);
         compose(&c, " but "); compose(&c, absent);
-        test_fail(g_composed_fail_msg);
+        test_fail(c.buf);
         return false;
     }
     char instances[16];
@@ -6319,10 +6328,10 @@ bool test_on_virt(void) { return dtb_has_compat("linux,dummy-virt"); }
 bool test_board_has(bool present, const char *what) {
     if (present) return true;
     if (test_on_virt()) {
-        struct composer c = { g_composed_fail_msg, sizeof(g_composed_fail_msg), 0 };
+        struct composer c = failure();
         compose(&c, "QEMU's virt machine has "); compose(&c, what);
         compose(&c, ", and this boot found none");
-        test_fail(g_composed_fail_msg);
+        test_fail(c.buf);
     } else {
         skip_with(what, ": this board has none", NULL, NULL);
     }

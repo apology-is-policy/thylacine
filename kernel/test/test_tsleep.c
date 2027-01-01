@@ -952,7 +952,7 @@ void test_timerbase_a_cpu_whose_timer_is_coarse_keeps_what_it_wakes(void) {
 }
 
 // timerbase.a_cpu_learns_that_its_timer_is_coarse -- the same timer, and the CPU may conclude from its
-// sleeps what it is: it asks for less, and what sleeps there runs in time.
+// sleeps what it is: it asks for less, and what sleeps there runs in time from the second round on.
 void test_timerbase_a_cpu_learns_that_its_timer_is_coarse(void) {
     sched_coarse_timer_for_test(true, true);
     tr_one_stays(false);
@@ -960,7 +960,7 @@ void test_timerbase_a_cpu_learns_that_its_timer_is_coarse(void) {
     if (!g_tr_ran) return;
     unsigned in_time = 0;
     for (unsigned r = 0; r < TR_ROUNDS; r++) in_time += g_tr_by[r] <= SCHED_LATE_NS;
-    TEST_ASSERT(in_time > TR_ROUNDS / 4u * 3u, "a CPU whose timer is coarse lets its sleepers wait for it");
+    TEST_ASSERT(in_time > TR_ROUNDS / 2u, "a CPU whose timer is coarse lets its sleepers wait for it");
 }
 
 void test_timerbase_two_that_wake_at_once_run_at_once(void) {
@@ -1083,10 +1083,11 @@ void test_tickless_coarse_timer(void) {
         p = idle_sleep_plan(&coarse, now, now + left, 500u * ms);
         const u64 asked = p.target - now, top = asked / 2u < most ? asked / 2u : most;
         TEST_EXPECT_EQ(p.slack, 0ull, "what was asked for less is not allowed for again");
-        if (left <= whole) {
+        if (left * 2u / 3u < whole) {
             TEST_EXPECT_EQ(asked, left, "a short rest is slept in one piece");
             continue;
         }
+        TEST_ASSERT(asked >= whole, "a CPU asks for less than tells it anything");
         TEST_ASSERT(asked + top <= left, "a coarse timer ends the sleep behind its deadline");
         TEST_ASSERT(asked + top + 2u >= left, "a CPU asks for less than it has to");
     }
@@ -1106,13 +1107,41 @@ void test_tickless_coarse_timer(void) {
         idle_sleep_ended(&s, 128u * ms, 0);
         TEST_EXPECT_EQ(s.coarse, TICKLESS_IDLE_DOUBTS - i, "each that ends in time takes of the doubt");
     }
-    idle_sleep_ended(&s, 128u * ms, most);
-    TEST_EXPECT_EQ(s.coarse, TICKLESS_IDLE_DOUBTS, "10 ms tell, however long the sleep");
+    const u64 late = timer_ns_to_counter(SCHED_LATE_NS);
+    idle_sleep_ended(&s, 128u * ms, late);
+    TEST_EXPECT_EQ(s.coarse, 0u, "a long sleep may end 2 ms late");
+    idle_sleep_ended(&s, 128u * ms, late + 1u);
+    TEST_EXPECT_EQ(s.coarse, TICKLESS_IDLE_DOUBTS, "and no later, or it tells");
+}
+
+// tickless.a_doubt_ends -- a CPU whose timer is exact was held once, and has one sleeper with that period
+// from then on. Asking for less makes its sleeps shorter than those that raise a doubt.
+void test_tickless_a_doubt_ends(void) {
+    const u64 now = 1ull << 40, far = timer_ns_to_counter(1000000000ull);
+    const u64 period[] = { 300, 500, 600, 760, 800, 1000, 1500, 2000, 2500, 2900, 4000, 9000, 20000, 60000, 300000 };
+    for (unsigned i = 0; i < sizeof(period) / sizeof(period[0]); i++) {
+        struct idle_sleep s = { .coarse = TICKLESS_IDLE_DOUBTS };
+        unsigned most_wakes = 0;
+        for (unsigned r = 0; r < TICKLESS_IDLE_DOUBTS; r++) {
+            unsigned wakes = 0;
+            for (u64 left = timer_ns_to_counter(period[i] * 1000u); left; wakes++) {
+                const u64 asked = idle_sleep_plan(&s, now, now + left, far).target - now;
+                TEST_ASSERT(asked != 0 && asked <= left && wakes < 9u, "each sleep brings the deadline nearer");
+                idle_sleep_ended(&s, asked, 0);
+                left -= asked;
+            }
+            if (wakes > most_wakes) most_wakes = wakes;
+        }
+        TEST_ASSERT(most_wakes <= 5u, "a doubt costs four wakes more at a deadline, at most");
+        if (period[i] >= 500u) TEST_EXPECT_EQ(s.coarse, 0u, "a CPU with short sleeps alone is in doubt for good");
+        else TEST_EXPECT_EQ(most_wakes, 1u, "and where it stays it costs nothing");
+    }
 }
 
 // This CPU's own idle, while its one thread sleeps: 4, 8 and 16 ms fit into 40, so it goes
 // three steps down. Another thread that runs here in between takes one back, and then the
-// next round has it. With a thread each millisecond it comes back up.
+// next round has it, as on a coarse timer, where only two fit. With a thread each millisecond
+// it comes back up.
 void test_tickless_idle_cpu_sleeps_longer(void) {
     struct Rendez r = RENDEZ_INIT;
     struct Thread *me = current_thread();

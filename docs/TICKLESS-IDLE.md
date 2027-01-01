@@ -858,7 +858,8 @@ That CPU is run. Without the allowance it gave each of its sleepers to another o
 it and would have been as late the next time: in most rounds of the tests, which is how the first start of
 this section on the Mac found it. QEMU's main loop, which waits for it, rounds up to a whole
 millisecond first, and so up to 1.5 ms come on top of the half; the 2 ms hold that too. Of 144 such sleeps 117 were over 2 ms
-late, and one was later than the allowance. A CPU that its host does not run is later, or had not asked for so long. The allowance is for the CPU's word about itself. For the deadlines of others 2 ms stay
+late, and one was later than the allowance. A CPU that its host does not run may hide behind that once, for 12 ms at
+most: what ended over 2 ms late it takes for a coarse timer's doing (9.13), and allows nothing at the next sleep. The allowance is for the CPU's word about itself. For the deadlines of others 2 ms stay
 the measure: whoever is awake can serve them at once, whatever the reason.
 
 A CPU that knows its timer to be coarse asks for less to begin with, and is allowed nothing (9.13).
@@ -952,8 +953,8 @@ Tests: `scheduler.a_deaf_peer_keeps_no_kick`, `a_deaf_peers_thread_is_fetched`,
 `a_busy_cpu_takes_a_deaf_peers_thread`, `a_busy_cpu_takes_it_when_nobody_comes`,
 `a_late_cpu_takes_a_busy_peers_backlog`, `a_cpu_that_comes_is_seen_to`,
 `a_busy_cpu_serves_a_long_past_deadline`, `an_idle_cpu_serves_a_long_past_deadline`,
-`timerbase.a_cpu_that_comes_late_gives_its_thread_away`. The others go by a clock of the test's
-own, so that no host has a say in them. How many looks it takes:
+`timerbase.a_cpu_that_comes_late_gives_its_thread_away`. These and the two of `timerbase` below sleep in real
+time. The others go by a clock of the test's own, so that no host has a say in them. How many looks it takes:
 `the_idle_are_told_before_a_queue_is_taken`, `a_second_late_queue_costs_one_look_more`,
 `one_that_has_been_by_is_told_again`, `a_held_lock_costs_a_look_alone`, `a_pause_costs_no_look`,
 `one_that_was_called_just_now_is_waited_for`. Where a thread goes:
@@ -970,20 +971,33 @@ When another CPU serves a deadline, what it does not wait for, and what it holds
 
 9.12 says what macOS does to a wait, and why a CPU that sleeps through it is not late. The sleeper is
 late all the same. On main nobody saw much of that: an idle CPU asks for 4 ms at most, so 2 ms is
-the worst. Measured in a guest as the Mac app starts it (Apple's interrupt controller, main f18b6ed64),
-sleeps of 1 to 32 ms ended 0.6 to 2.1 ms late at most. With the longer sleeps of 9.10 a CPU may wait for the
-whole of it in one piece, and half of 20 ms is 10.
+about the worst. With the longer sleeps of 9.10 a CPU may wait for the whole of it in one piece, and half
+of 20 ms is 10. Measured in a guest on the Mac, 50 sleeps of each length, started as the app does it
+(Apple's interrupt controller, GICv3); how late they ended, in ms, median and latest:
+
+| asked | main f18b6ed64, the worst of three rounds | with 9.10 (3f9efaa1b), two rounds |
+|---|---|---|
+| 4 ms | 1.95 / 2.13 | 2.03 / 2.12 and 1.88 / 2.12 |
+| 8 ms | 1.01 / 1.90 | 1.03 / 1.96 and 1.00 / 2.05 |
+| 16 ms | 0.86 / 2.07 | 0.94 / 3.99 and 2.04 / 3.47 |
+| 32 ms | 1.05 / 1.94 | 1.84 / 7.05 and 2.08 / 7.94 |
+
+Few of them meet a CPU that has slept long, for the guest's own threads wake it now and then.
 
 So a CPU finds out what timer it has (`idle_sleep_ended`). A sleep that its one-shot ended says by how much it
-was late, and over a quarter of the sleep, or over 5 ms, is what no exact timer does. From then on it asks for
-less when a deadline is ahead (`idle_sleep_plan`, `early`): two thirds of what is left, and from 30 ms on 10 ms
-less. Late by half, that is just in time. If it comes earlier the CPU asks again for what is left, and
-below 0.5 ms it asks for all. The re-poll is bounded by the same rule: one that came late would
-come behind the deadline too. For the re-poll itself nobody waits, and it may come as late as it likes.
+was late, and over a quarter of the sleep, or over 2 ms, is what no exact timer does. Over 2 ms, and not
+half of what a coarse one may take: a CPU that is awake serves the deadline at 2 ms and calls this one, which then
+never learns how long it would have slept. From then on it asks for less when a deadline is ahead
+(`idle_sleep_plan`, `early`): two thirds of what is left, and from 30 ms on 10 ms
+less. Late by half, that is just in time. If it comes earlier the CPU asks again for what is left. It never
+asks for less than 0.5 ms to come early, but for the rest in one piece. The re-poll is bounded by the same rule:
+one that came late would come behind the deadline too. For the re-poll itself nobody waits, and it may
+come as late as it likes.
 
 A host that was only busy leaves the same mark, and the CPU is wrong about it until eight sleeps have
-ended in time (`TICKLESS_IDLE_DOUBTS`). That costs a wake or two at each deadline meanwhile. Sleeps below 2 ms
-say nothing.
+ended in time (`TICKLESS_IDLE_DOUBTS`). That costs up to four wakes more at each deadline meanwhile. A sleep below
+2 ms raises no doubt, for a quarter of it is little. But it takes from one: asking for less makes short
+sleeps of long ones, and a CPU whose sleeper comes every 2.5 ms would have no others.
 
 A CPU that asked for less has allowed for its timer. So behind such a sleep it is late 2 ms after the deadline, as at a
 tick, and `host_slack` is for those that do not know their timer yet.
@@ -994,4 +1008,5 @@ microsecond, and the guest's four CPUs would then be real-time threads of the Ma
 
 The model of the park (`specs/sched_tickless.tla`) leaves the one-shot out. A sleep that ends before its
 deadline is a wake with nothing to do, as the re-poll is, and the CPU parks again with a new one.
-Tests: `tickless.coarse_timer` (the arithmetic, and what tells), `timerbase.a_cpu_learns_that_its_timer_is_coarse`.
+Tests: `tickless.coarse_timer` (the arithmetic, and what tells), `tickless.a_doubt_ends`,
+`timerbase.a_cpu_learns_that_its_timer_is_coarse`. `scheduler.a_tick_has_no_timer_to_allow_for` holds that a tick allows nothing.

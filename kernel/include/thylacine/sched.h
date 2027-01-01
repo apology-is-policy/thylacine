@@ -135,7 +135,8 @@ bool sched_idle_in_wfi(unsigned cpu_idx);
 // Tickless idle (NO_HZ_IDLE; docs/TICKLESS-IDLE.md TI-1, #299). The earliest
 // pending deadline (absolute CNTVCT counter value) on this CPU's timer base, or 0
 // if none. The idle loop (TI-2) arms its one-shot to
-// min(this, now + TICKLESS_IDLE_BACKSTOP) before WFI so a genuinely-idle CPU
+// min(this, now + TICKLESS_IDLE_BACKSTOP) before WFI, earlier on a timer that it has
+// found coarse (idle_sleep_plan), so a genuinely-idle CPU
 // takes no 1 kHz ticks yet still wakes for the next real deadline. One load.
 u64 timerwait_earliest_deadline(void);
 
@@ -188,7 +189,7 @@ bool timer_base_is_free_for_test(void);
 // A host's timer that ended one sleep late, as a coarse one does (SCHED_SLACK_NS), counts as coarse
 // until so many have ended in time.
 #define TICKLESS_IDLE_DOUBTS       8u
-// What is left to a deadline is slept in one piece below this, coarse or not.
+// It asks for no less than this, to come early: a shorter rest is slept in one piece.
 #define TICKLESS_IDLE_WHOLE_NS     500000ull
 
 // What an idle CPU knows of its last sleep: its count of switches then, how many times
@@ -450,8 +451,8 @@ void sched_help_late_peers_for_test(u64 now, unsigned held);  // and do; `held`'
 bool sched_sender_for_test(bool (*send)(u32 cpus, u32 sgi_intid));
 void sched_serve_late_for_test(u64 now);  // what a CPU that is awake does for the others' deadlines at that counter value
 // And for all of them, its own too, at a tick (`asked` is 0) or behind a sleep of so many counts that
-// it may have `overslept`.
-void sched_look_at_deadlines_for_test(u64 now, u64 asked, bool overslept);
+// it may have `overslept`. True if it still gives away what it wakes, behind the look.
+bool sched_look_at_deadlines_for_test(u64 now, u64 asked, bool overslept);
 // An idle CPU sleeps until its next deadline, and the timer ends each such sleep late by half. `told`:
 // the CPU may conclude from it that its timer is coarse.
 void sched_coarse_timer_for_test(bool on, bool told);

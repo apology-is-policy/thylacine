@@ -3171,14 +3171,22 @@ void sched_serve_late_for_test(u64 now) {
     spin_unlock_irqrestore(NULL, s);
 }
 
-void sched_look_at_deadlines_for_test(u64 now, u64 asked, bool overslept) {
+bool sched_look_at_deadlines_for_test(u64 now, u64 asked, bool overslept) {
     irq_state_t s = spin_lock_irqsave(NULL);
     timerwait_tick(smp_cpu_idx_self(), now, host_slack(asked), overslept);
+    bool still = this_cpu_sched()->came_late;
     spin_unlock_irqrestore(NULL, s);
+    return still;
 }
 
 static volatile bool g_coarse_timer, g_coarse_told;
-void sched_coarse_timer_for_test(bool on, bool told) { g_coarse_told = told; g_coarse_timer = on; }
+void sched_coarse_timer_for_test(bool on, bool told) {
+    irq_state_t s = spin_lock_irqsave(NULL);
+    g_coarse_told = told;
+    g_coarse_timer = on;
+    this_cpu_sched()->sleep.coarse = 0;     // what one test taught it is not the next one's
+    spin_unlock_irqrestore(NULL, s);
+}
 
 u64 sched_late_at_for_test(u64 at) {
     irq_state_t s = spin_lock_irqsave(NULL);
@@ -3230,8 +3238,8 @@ u64 tickless_target_cnt(u64 now_cnt, u64 earliest_deadline, u64 backstop_cnt) {
 // half of that, or SCHED_SLACK_NS.
 static u64 early(u64 left) {
     u64 most = timer_ns_to_counter(SCHED_SLACK_NS);
-    if (left <= timer_ns_to_counter(TICKLESS_IDLE_WHOLE_NS)) return left;
     u64 ask = left - (left + 2u) / 3u;
+    if (ask < timer_ns_to_counter(TICKLESS_IDLE_WHOLE_NS)) return left;
     return ask / 2u < most ? ask : left - most;
 }
 
@@ -3247,13 +3255,18 @@ struct idle_plan idle_sleep_plan(const struct idle_sleep *s, u64 now, u64 deadli
     return p;
 }
 
-// Over half of what a coarse timer takes tells one from a timer that is exact. A host that was busy
-// once leaves a doubt, which costs a wake or two at the next deadlines. A short sleep says nothing.
+// No exact timer ends a sleep late by a quarter of it, or by SCHED_LATE_NS: a CPU that was called for
+// a deadline by then may have slept on for longer. A host that was busy once leaves the same mark, which
+// costs up to four wakes more at each of the next deadlines. A sleep below 2 ms leaves none, for there
+// little is a quarter. But it takes from one: a CPU may have no others.
 VISIBLE_IF_KERNEL_TESTS
 void idle_sleep_ended(struct idle_sleep *s, u64 asked, u64 late) {
-    if (asked < timer_ns_to_counter(SCHED_LATE_NS)) return;
-    if (late > host_slack(asked) / 2u) s->coarse = TICKLESS_IDLE_DOUBTS;
-    else if (s->coarse) s->coarse--;
+    const u64 much = timer_ns_to_counter(SCHED_LATE_NS);
+    if (late > asked / 4u || late > much) {
+        if (asked >= much) s->coarse = TICKLESS_IDLE_DOUBTS;
+    } else if (asked >= timer_ns_to_counter(TICKLESS_IDLE_WHOLE_NS) && s->coarse) {
+        s->coarse--;
+    }
 }
 
 void sched_mark_tick_armed(void) {
@@ -3377,8 +3390,9 @@ void sched_idle_park(bool tickless) {
     u64 asked        = 0;  // for how long it is to sleep
     u64 slack        = 0;  // and how much longer its host may let it
     if (go_tickless) {
-        // Arm a one-shot to the nearest deadline (or the backstop) instead of
-        // leaving the 1 kHz periodic tick armed -- a genuinely-idle CPU then
+        // Arm a one-shot to the nearest deadline (or the backstop; or ahead of them
+        // on a coarse timer, idle_sleep_plan) instead of leaving the 1 kHz
+        // periodic tick armed -- a genuinely-idle CPU then
         // takes no timer IRQs until a real wake (the #299 fix). idle_in_wfi is
         // already TRUE (set above, BEFORE this arm + the WFI) -> register-then-
         // observe: a peer placing work sends IPI_RESCHED which the WFI sees
