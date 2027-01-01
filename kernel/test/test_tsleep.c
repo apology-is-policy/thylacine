@@ -939,15 +939,28 @@ void test_timerbase_a_cpu_at_rest_runs_what_it_wakes(void) { tr_one_stays(false)
 void test_timerbase_a_small_cpu_at_rest_runs_it_too(void) { tr_one_stays(true); }
 
 // timerbase.a_cpu_whose_timer_is_coarse_keeps_what_it_wakes -- every sleep of cpu0's ends late by half
-// of it, as macOS ends them. cpu0 is run all the while, and no other CPU would be in time.
+// of it, as macOS ends them. cpu0 is run all the while, and no other CPU would be in time. It does not
+// know its timer yet.
 void test_timerbase_a_cpu_whose_timer_is_coarse_keeps_what_it_wakes(void) {
-    sched_coarse_timer_for_test(true);
+    sched_coarse_timer_for_test(true, false);
     tr_one_stays(false);
-    sched_coarse_timer_for_test(false);
+    sched_coarse_timer_for_test(false, false);
     if (!g_tr_ran) return;
     unsigned coarse = 0;
     for (unsigned r = 0; r < TR_ROUNDS; r++) coarse += g_tr_by[r] > SCHED_LATE_NS;
     TEST_ASSERT(coarse > TR_ROUNDS / 4u, "premise: the sleeps ended over two ticks late");
+}
+
+// timerbase.a_cpu_learns_that_its_timer_is_coarse -- the same timer, and the CPU may conclude from its
+// sleeps what it is: it asks for less, and what sleeps there runs in time.
+void test_timerbase_a_cpu_learns_that_its_timer_is_coarse(void) {
+    sched_coarse_timer_for_test(true, true);
+    tr_one_stays(false);
+    sched_coarse_timer_for_test(false, true);
+    if (!g_tr_ran) return;
+    unsigned in_time = 0;
+    for (unsigned r = 0; r < TR_ROUNDS; r++) in_time += g_tr_by[r] <= SCHED_LATE_NS;
+    TEST_ASSERT(in_time > TR_ROUNDS / 4u * 3u, "a CPU whose timer is coarse lets its sleepers wait for it");
 }
 
 void test_timerbase_two_that_wake_at_once_run_at_once(void) {
@@ -1054,6 +1067,47 @@ void test_tickless_idle_depth(void) {
     TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 99u, false), shortest, "and not below the shortest");
     s.slept_out = true;
     TEST_EXPECT_EQ(idle_sleep_next_ns(&s, 99u, false), shortest << 1, "a thread is counted once");
+}
+
+// tickless.coarse_timer -- what a CPU asks for, and allows its host, when sleeps end late by half, 10 ms
+// at most; and how it finds out that they do.
+void test_tickless_coarse_timer(void) {
+    const u64 ms = timer_ns_to_counter(1000ull * 1000ull), now = 1000ull * ms, far = now + 500ull * ms;
+    const u64 whole = timer_ns_to_counter(TICKLESS_IDLE_WHOLE_NS), most = timer_ns_to_counter(SCHED_SLACK_NS);
+    const struct idle_sleep exact = {0}, coarse = { .coarse = 1 };
+    struct idle_plan p = idle_sleep_plan(&exact, now, now + 9u * ms, 128u * ms);
+    TEST_EXPECT_EQ(p.target, now + 9u * ms, "with an exact timer a CPU asks for what it wants");
+    TEST_EXPECT_EQ(p.slack, 9u * ms / 2u, "and allows half of it, for it may not know its timer yet");
+    TEST_EXPECT_EQ(idle_sleep_plan(&exact, now, far, 128u * ms).slack, most, "and not over 10 ms");
+    for (u64 left = whole / 4u; left < 400u * ms; left += left / 3u) {
+        p = idle_sleep_plan(&coarse, now, now + left, 500u * ms);
+        const u64 asked = p.target - now, top = asked / 2u < most ? asked / 2u : most;
+        TEST_EXPECT_EQ(p.slack, 0ull, "what was asked for less is not allowed for again");
+        if (left <= whole) {
+            TEST_EXPECT_EQ(asked, left, "a short rest is slept in one piece");
+            continue;
+        }
+        TEST_ASSERT(asked + top <= left, "a coarse timer ends the sleep behind its deadline");
+        TEST_ASSERT(asked + top + 2u >= left, "a CPU asks for less than it has to");
+    }
+    p = idle_sleep_plan(&coarse, now, now + 9u * ms, 4u * ms);
+    TEST_EXPECT_EQ(p.target, now + 4u * ms, "the re-poll comes first if it is nearer");
+    TEST_EXPECT_EQ(idle_sleep_plan(&coarse, now, 0, 4u * ms).target, now + 4u * ms, "no deadline, no haste");
+    TEST_EXPECT_EQ(idle_sleep_plan(&coarse, now, now - ms, 4u * ms).target, now - ms, "what is past is due");
+
+    struct idle_sleep s = {0};
+    idle_sleep_ended(&s, 4u * ms, ms);
+    TEST_EXPECT_EQ(s.coarse, 0u, "a quarter of the sleep is no sign of a coarse timer");
+    idle_sleep_ended(&s, ms, ms);
+    TEST_EXPECT_EQ(s.coarse, 0u, "and a short sleep is none of anything");
+    idle_sleep_ended(&s, 4u * ms, 2u * ms);
+    TEST_EXPECT_EQ(s.coarse, TICKLESS_IDLE_DOUBTS, "one sleep that ends late by half tells");
+    for (unsigned i = 1; i <= TICKLESS_IDLE_DOUBTS; i++) {
+        idle_sleep_ended(&s, 128u * ms, 0);
+        TEST_EXPECT_EQ(s.coarse, TICKLESS_IDLE_DOUBTS - i, "each that ends in time takes of the doubt");
+    }
+    idle_sleep_ended(&s, 128u * ms, most);
+    TEST_EXPECT_EQ(s.coarse, TICKLESS_IDLE_DOUBTS, "10 ms tell, however long the sleep");
 }
 
 // This CPU's own idle, while its one thread sleeps: 4, 8 and 16 ms fit into 40, so it goes

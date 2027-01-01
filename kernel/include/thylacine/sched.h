@@ -185,18 +185,34 @@ bool timer_base_is_free_for_test(void);
 // last, up to 4 ms << this = 128 ms.
 #define TICKLESS_IDLE_DEEPEST      5u
 
+// A host's timer that ended one sleep late, as a coarse one does (SCHED_SLACK_NS), counts as coarse
+// until so many have ended in time.
+#define TICKLESS_IDLE_DOUBTS       8u
+// What is left to a deadline is slept in one piece below this, coarse or not.
+#define TICKLESS_IDLE_WHOLE_NS     500000ull
+
 // What an idle CPU knows of its last sleep: its count of switches then, how many times
-// the re-poll is doubled, and whether that sleep lasted until its re-poll.
+// the re-poll is doubled, and whether that sleep lasted until its re-poll. And for how many more
+// sleeps its timer counts as coarse.
 struct idle_sleep {
     u64  nctxt;
     u8   depth;
     bool slept_out;
+    u8   coarse;
 };
+
+// A sleep to come: when the one-shot is to end it, and how much later than that is no sign of a CPU
+// that is not run. Counter values.
+struct idle_plan { u64 target, slack; };
 
 #ifdef KERNEL_TESTS
 // Pure: how long the next sleep may last, in ns. `nctxt`: the CPU's switches so far, which
 // tell whether a thread ran since the last one; `starved`: a peer has work queued.
 u64 idle_sleep_next_ns(struct idle_sleep *s, u64 nctxt, bool starved);
+// Pure: the sleep from `now` on, with the nearest deadline (0: none) and the re-poll after `repoll`.
+struct idle_plan idle_sleep_plan(const struct idle_sleep *s, u64 now, u64 deadline, u64 repoll);
+// Pure: the one-shot ended a sleep of `asked` counts, `late` counts after those.
+void idle_sleep_ended(struct idle_sleep *s, u64 asked, u64 late);
 // Pure: the ns that a CPU's idle word says at `now_ns` (struct CpuSched.idle_clock).
 u64 idle_clock_at(u64 word, u64 now_ns);
 unsigned sched_test_idle_depth(unsigned cpu);
@@ -436,7 +452,9 @@ void sched_serve_late_for_test(u64 now);  // what a CPU that is awake does for t
 // And for all of them, its own too, at a tick (`asked` is 0) or behind a sleep of so many counts that
 // it may have `overslept`.
 void sched_look_at_deadlines_for_test(u64 now, u64 asked, bool overslept);
-void sched_coarse_timer_for_test(bool on);  // an idle CPU sleeps to its next deadline, and half as long again
+// An idle CPU sleeps until its next deadline, and the timer ends each such sleep late by half. `told`:
+// the CPU may conclude from it that its timer is coarse.
+void sched_coarse_timer_for_test(bool on, bool told);
 u64  sched_late_at_for_test(u64 at);  // when the calling CPU last came late is `at` now; what it was
 void sched_hold_queue_for_test(unsigned cpu, bool hold);  // its run lock, taken and let go; IRQs masked
 bool sched_parked_for_test(unsigned cpu);  // its idle sleeps, or is about to and looks at nothing more

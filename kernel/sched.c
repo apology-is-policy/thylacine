@@ -3135,9 +3135,9 @@ static void serve_late_peers(u32 late, u64 now) {
         if (late >> i & 1u) timer_base_expire(&g_timer_base[i], now, false);
 }
 
-// What a CPU does for the deadlines at every tick and at the end of an idle one's sleep, which was
-// to take `asked` counts, and during which it may have been called a while ago (`overslept`). IRQs
-// masked, `now` a counter value.
+// What a CPU does for the deadlines at every tick and at the end of an idle one's sleep, which its
+// host's timer may have ended `slack` counts late, and during which it may have been called a while
+// ago (`overslept`). IRQs masked, `now` a counter value.
 //
 // First whether it comes late itself: what it wakes now goes by that (cpu_rests). Then which
 // others are late, all of them, so that no sleeper goes to one that is. Then the wakes, and the
@@ -3150,10 +3150,10 @@ static void serve_late_peers(u32 late, u64 now) {
 //
 // Of others 2 ms are long past whatever the reason, for this CPU is awake and can serve them. Of
 // itself it allows for a timer that its host lets come late.
-static void timerwait_tick(unsigned self, u64 now, u64 asked, bool overslept) {
+static void timerwait_tick(unsigned self, u64 now, u64 slack, bool overslept) {
     spin_preempt_inc();
     struct CpuSched *cs = &g_cpu_sched[self];
-    cs->came_late = overslept || long_past(&g_timer_base[self], now, host_slack(asked));
+    cs->came_late = overslept || long_past(&g_timer_base[self], now, slack);
     u32 late = g_sched_notify_enabled ? note_late_peers(self, now) : 0;
     timer_base_expire(&g_timer_base[self], now, true);
     serve_late_peers(late, now);
@@ -3173,12 +3173,12 @@ void sched_serve_late_for_test(u64 now) {
 
 void sched_look_at_deadlines_for_test(u64 now, u64 asked, bool overslept) {
     irq_state_t s = spin_lock_irqsave(NULL);
-    timerwait_tick(smp_cpu_idx_self(), now, asked, overslept);
+    timerwait_tick(smp_cpu_idx_self(), now, host_slack(asked), overslept);
     spin_unlock_irqrestore(NULL, s);
 }
 
-static volatile bool g_coarse_timer;
-void sched_coarse_timer_for_test(bool on) { g_coarse_timer = on; }
+static volatile bool g_coarse_timer, g_coarse_told;
+void sched_coarse_timer_for_test(bool on, bool told) { g_coarse_told = told; g_coarse_timer = on; }
 
 u64 sched_late_at_for_test(u64 at) {
     irq_state_t s = spin_lock_irqsave(NULL);
@@ -3224,6 +3224,36 @@ u64 tickless_target_cnt(u64 now_cnt, u64 earliest_deadline, u64 backstop_cnt) {
     u64 backstop = now_cnt + backstop_cnt;
     return (earliest_deadline != 0 && earliest_deadline < backstop)
          ? earliest_deadline : backstop;
+}
+
+// For how long to ask so that a coarse timer ends the sleep within `left` counts: what comes on top is
+// half of that, or SCHED_SLACK_NS.
+static u64 early(u64 left) {
+    u64 most = timer_ns_to_counter(SCHED_SLACK_NS);
+    if (left <= timer_ns_to_counter(TICKLESS_IDLE_WHOLE_NS)) return left;
+    u64 ask = left - (left + 2u) / 3u;
+    return ask / 2u < most ? ask : left - most;
+}
+
+// With a coarse timer the sleep is to end early, be it the re-poll that ends it: what is left to the
+// deadline then is the next one's. So nothing of such a timer is allowed for on top.
+VISIBLE_IF_KERNEL_TESTS
+struct idle_plan idle_sleep_plan(const struct idle_sleep *s, u64 now, u64 deadline, u64 repoll) {
+    bool coarse = s->coarse && deadline > now;
+    if (coarse) deadline = now + early(deadline - now);
+    struct idle_plan p;
+    p.target = tickless_target_cnt(now, deadline, repoll);
+    p.slack  = coarse || p.target <= now ? 0 : host_slack(p.target - now);
+    return p;
+}
+
+// Over half of what a coarse timer takes tells one from a timer that is exact. A host that was busy
+// once leaves a doubt, which costs a wake or two at the next deadlines. A short sleep says nothing.
+VISIBLE_IF_KERNEL_TESTS
+void idle_sleep_ended(struct idle_sleep *s, u64 asked, u64 late) {
+    if (asked < timer_ns_to_counter(SCHED_LATE_NS)) return;
+    if (late > host_slack(asked) / 2u) s->coarse = TICKLESS_IDLE_DOUBTS;
+    else if (s->coarse) s->coarse--;
 }
 
 void sched_mark_tick_armed(void) {
@@ -3345,6 +3375,7 @@ void sched_idle_park(bool tickless) {
     u64 armed_target = 0;  // TI-4e: one-shot target, kept for the wake-source classify below
     u64 repoll_at    = 0;
     u64 asked        = 0;  // for how long it is to sleep
+    u64 slack        = 0;  // and how much longer its host may let it
     if (go_tickless) {
         // Arm a one-shot to the nearest deadline (or the backstop) instead of
         // leaving the 1 kHz periodic tick armed -- a genuinely-idle CPU then
@@ -3358,10 +3389,13 @@ void sched_idle_park(bool tickless) {
 #ifdef KERNEL_TESTS
         if (g_coarse_timer && !starved)     // a deadline is to end the sleep, and not the re-poll
             repoll = timer_ns_to_counter(TICKLESS_IDLE_BACKSTOP_NS << TICKLESS_IDLE_DEEPEST);
+        if (g_coarse_timer && !g_coarse_told) cs->sleep.coarse = 0;
 #endif
         u64 now    = timer_get_counter();
         repoll_at    = now + repoll;
-        armed_target = tickless_target_cnt(now, timerwait_earliest_deadline(), repoll);
+        struct idle_plan p = idle_sleep_plan(&cs->sleep, now, timerwait_earliest_deadline(), repoll);
+        armed_target = p.target;
+        slack        = p.slack;
         asked        = armed_target > now ? armed_target - now : 0;
         timer_arm_oneshot_cnt(armed_target);
     }
@@ -3387,7 +3421,9 @@ void sched_idle_park(bool tickless) {
         // signal -- TI-4e measured 99.85% IPI under the 100 ms deep-park, proving
         // the wake path correct (the boot slowdown was HVF deep-park resume
         // LATENCY, not a stranding gap), which the 4 ms re-poll then mitigates.
-        if (timer_get_counter() >= armed_target) {
+        const u64 woke = timer_get_counter();
+        if (woke >= armed_target) {
+            idle_sleep_ended(&cs->sleep, asked, woke - armed_target);
             __atomic_fetch_add(&g_wc_tickless_oneshot_wakes, 1, __ATOMIC_RELAXED);
             // A sleep over a peer's backlog says nothing about how quiet it is.
             cs->sleep.slept_out = armed_target == repoll_at && !starved;
@@ -3410,7 +3446,7 @@ void sched_idle_park(bool tickless) {
         timer_arm_this_cpu();
         // A CPU whose deadline another one served finds none of its own past. It was called.
         bool overslept = called_for(cs, timer_now_ns(), SCHED_LATE_NS);
-        timerwait_tick(smp_cpu_idx_self(), timer_get_counter(), asked, overslept);
+        timerwait_tick(smp_cpu_idx_self(), timer_get_counter(), slack, overslept);
     }
     // TI-4d: charge the park. timer_now_ns() is monotonic CNTVCT-derived (a
     // register read, no vmexit), so bracketing the WFI is cheap. The tickless

@@ -324,7 +324,8 @@ that was just being woken for it (`scheduler.a_cpu_whose_deadline_was_served_cam
 Behind a sleep half of what it was to take is allowed on top, `SCHED_SLACK_NS` at most (`host_slack`), for
 macOS ends the sleep of a virtual CPU late by up to that much although it runs it (S29-850;
 `scheduler.a_long_sleep_may_end_later`, `timerbase.a_cpu_whose_timer_is_coarse_keeps_what_it_wakes`). For the
-deadlines of others nothing is allowed.
+deadlines of others nothing is allowed, nor for one's own behind a sleep that was planned for such a timer
+(`idle_sleep_plan`; see Performance).
 `cpu_rests` is false during that look, so the woken thread goes to an idle peer. The flag ends with the
 look: what this CPU is in time for it keeps, also 0.5 ms behind a late one
 (`timerbase.a_cpu_that_came_late_keeps_what_it_wakes_in_time`). `late_at`, written behind the wakes,
@@ -581,6 +582,13 @@ a half-initialized CPU that reaches the idle loop is worse than no CPU.
   (docs/TICKLESS-IDLE.md 9.10). What an IPI to a vCPU that the host has stalled
   leaves lying is found by the tick of any CPU that runs, and is with a CPU that
   comes, or in the busy one's own queue, by as many ticks as there are CPUs.
+- **A CPU learns whether its timer is coarse** (S29-851; `idle_sleep_ended`). A sleep of 2 ms or
+  more that its one-shot ended over a quarter of itself late, or over 5 ms, says so, for the next eight that
+  end in time. While it holds, `idle_sleep_plan` ends the sleep early enough that as much again on top
+  still meets the next deadline: two thirds of what is left, from 30 ms on 10 ms less, and all of it below 0.5 ms.
+  Without it the longer re-poll would let a guest's timed sleeps on macOS end up to 10 ms late, where 4 ms
+  bounded that to 2. An exact timer costs nothing by it, and a host that was busy once a wake or two
+  (docs/TICKLESS-IDLE.md 9.13; `tickless.coarse_timer`, `timerbase.a_cpu_learns_that_its_timer_is_coarse`).
 - **A CPU's idle time counts a park that is under way.** `idle_clock` is one
   word for the sum and the start, so a reader on another CPU meets no moment
   between two; `sched_cpu_idle_ns` never tells less than it told before, for the

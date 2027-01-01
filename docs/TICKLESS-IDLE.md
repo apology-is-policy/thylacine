@@ -861,6 +861,8 @@ millisecond first, and so up to 1.5 ms come on top of the half; the 2 ms hold th
 late, and one was later than the allowance. A CPU that its host does not run is later, or had not asked for so long. The allowance is for the CPU's word about itself. For the deadlines of others 2 ms stay
 the measure: whoever is awake can serve them at once, whatever the reason.
 
+A CPU that knows its timer to be coarse asks for less to begin with, and is allowed nothing (9.13).
+
 With more late sleepers than idle CPUs the rest go to one that was called just now, each
 behind another. Here they would be late at every wake, there they wait once. That is for the
 sleepers alone, and not for what this CPU wakes otherwise. If the peer does not come either,
@@ -963,3 +965,33 @@ When another CPU serves a deadline, what it does not wait for, and what it holds
 `a_long_sleep_may_end_later`, `timerbase.a_cpu_whose_timer_is_coarse_keeps_what_it_wakes`. When a CPU calls another:
 `a_waker_stopped_at_its_call_holds_up_nobody`, `torpor.a_waker_stopped_at_its_call`,
 `a_handler_calls_under_an_interrupted_lock`, `who_waits_calls_first`, `calls_owed_together_are_one`.
+
+### 9.13 A timer that is coarse (S29-851, 2027-01-01)
+
+9.12 says what macOS does to a wait, and why a CPU that sleeps through it is not late. The sleeper is
+late all the same. On main nobody saw much of that: an idle CPU asks for 4 ms at most, so 2 ms is
+the worst. Measured in a guest as the Mac app starts it (Apple's interrupt controller, main f18b6ed64),
+sleeps of 1 to 32 ms ended 0.6 to 2.1 ms late at most. With the longer sleeps of 9.10 a CPU may wait for the
+whole of it in one piece, and half of 20 ms is 10.
+
+So a CPU finds out what timer it has (`idle_sleep_ended`). A sleep that its one-shot ended says by how much it
+was late, and over a quarter of the sleep, or over 5 ms, is what no exact timer does. From then on it asks for
+less when a deadline is ahead (`idle_sleep_plan`, `early`): two thirds of what is left, and from 30 ms on 10 ms
+less. Late by half, that is just in time. If it comes earlier the CPU asks again for what is left, and
+below 0.5 ms it asks for all. The re-poll is bounded by the same rule: one that came late would
+come behind the deadline too. For the re-poll itself nobody waits, and it may come as late as it likes.
+
+A host that was only busy leaves the same mark, and the CPU is wrong about it until eight sleeps have
+ended in time (`TICKLESS_IDLE_DOUBTS`). That costs a wake or two at each deadline meanwhile. Sleeps below 2 ms
+say nothing.
+
+A CPU that asked for less has allowed for its timer. So behind such a sleep it is late 2 ms after the deadline, as at a
+tick, and `host_slack` is for those that do not know their timer yet.
+
+Why here and not in the host: under Apple's controller the vCPU waits inside `hv_vcpu_run()`, and nothing that
+QEMU asks of its own timers reaches it. A thread with a time constraint would be woken to the
+microsecond, and the guest's four CPUs would then be real-time threads of the Mac whatever they run.
+
+The model of the park (`specs/sched_tickless.tla`) leaves the one-shot out. A sleep that ends before its
+deadline is a wake with nothing to do, as the re-poll is, and the CPU parks again with a new one.
+Tests: `tickless.coarse_timer` (the arithmetic, and what tells), `timerbase.a_cpu_learns_that_its_timer_is_coarse`.
