@@ -25,7 +25,7 @@
 #   /file?NAME  a file of 17,000 bytes that calls itself NAME       /files     links to files      /many   asks to save six of them
 #   /slowfile   two of ten million bytes, and no more       /cutfile   breaks off after 5,000 of 100,000      /odd   a kind that nobody shows
 #   /waits      never answers, and /waiting says how many still wait for that       /hoards   asks for five files of that kind when it is first touched, /hoards?alone by itself, /hoards?shuts too, and closes itself then; a long list is at its foot
-#   /takes?N[,HOW]   asks six things that nobody answers of each of N servers; HOW: sockets, or both, or asks (each needs the leave of its server first, and no server gives it), or worker (its service worker asks). Its own server holds none of them, its title counts its visits, in a frame it tells the page around it when it has asked, and a click goes to second.html
+#   /takes?N[,HOW]   asks six things that nobody answers of each of N servers; HOW: sockets, or deaf (these don't hear that they shall end), or both, or asks (each needs the leave of its server first, and no server gives it), or worker (its service worker asks). Its own server holds none of them, its title counts its visits, in a frame it tells the page around it when it has asked, and a click goes to second.html
 #   /shared     may be asked for by pages of every website      /heavy?N   a file of N bytes as fast as it is taken
 #   /shuts?U    a click asks for the file U, and the page closes itself a moment later
 #   /slowly?MS,NAME   a file after MS      /apart   says what a shared worker told it that has to run in a process of its own      /goes?U   gives a file, and goes to U then
@@ -85,23 +85,57 @@ class Site(http.server.SimpleHTTPRequestHandler):
                 while self.connection.recv(1000): pass # until whoever asked hangs up
             except OSError: pass
             waiting.remove(self)
-        elif path == '/socket': # a WebSocket that is taken and never says a word; it counts at /waiting as the others do. /socket?N says one message of N bytes at once, and /socket?takes says how many bytes its first message had, when all of it is there
+        elif path == '/socket': # a WebSocket that is taken and never says a word; it counts at /waiting as the others do. /socket?N says one message of N bytes (126 or more); on a secure line that is one record for each thousand, and they come together;
+            # /socket?takes says how many bytes its first message had, when all of it is there. It hangs up when its page says that it ends, and /socket?deaf doesn't; /socket?late says the same back after two seconds;
+            # /socket?bye ends first, with 4001, and somebody has asked for /now?echoed when the browser has said that back; /socket?slow takes the first 8 MB of a message in six seconds or more, /now?took says that all of it came, and the goodbye after it gets its answer;
+            # /socket?slower takes all of it as slowly; /socket?dumb takes nothing; /socket?rude ends with 4001 too and hangs up at once, and /socket?ruder a second later, with all that its page has said still unread, so that the line is reset
             self.close_connection = True; says = base64.b64encode(hashlib.sha1((self.headers['Sec-WebSocket-Key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest())
-            self.wfile.write(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + says + b'\r\n\r\n' + (b'\x82\x7f' + struct.pack('>Q', int(query)) + b's' * int(query) if query.isdigit() else b'')); self.wfile.flush()
+            def frame(slow=0): # the kind of the next one, how long it is and what it begins with
+                head = self.rfile.read(2)
+                if len(head) < 2: raise ConnectionError('the line has ended')
+                size = head[1] & 127; size = struct.unpack('>H', self.rfile.read(2))[0] if size == 126 else struct.unpack('>Q', self.rfile.read(8))[0] if size == 127 else size
+                mask, begins, left = self.rfile.read(4), b'', size
+                while left:
+                    part = self.rfile.read(min(left, 1 << 16))
+                    if not part: raise ConnectionError('the line has ended')
+                    begins = begins or part[:125]; left -= len(part)
+                    if size - left < slow: time.sleep(.05)
+                return head[0] & 15, size, bytes(one ^ mask[at % 4] for at, one in enumerate(begins))
+            happened = lambda name: EVENTS.setdefault(name, threading.Event()).set()
+            if query in ('slow', 'slower', 'dumb', 'ruder'): self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 16)
+            together = query.isdigit() and getattr(socket, 'TCP_CORK', 0)
+            if together: self.connection.setsockopt(socket.IPPROTO_TCP, together, 1)
+            hello = b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + says + b'\r\n\r\n'
+            if query.isdigit(): hello += (b'\x82\x7f' + struct.pack('>Q', int(query)) if int(query) > 65535 else b'\x82\x7e' + struct.pack('>H', int(query))) + b's' * int(query)
+            for at in range(0, len(hello), 1000): self.wfile.write(hello[at:at + 1000])
+            self.wfile.flush()
+            if together: self.connection.setsockopt(socket.IPPROTO_TCP, together, 0)
             waiting.append(self)
             try:
-                if query == 'takes':
-                    size = self.rfile.read(2)[1] & 127; size = struct.unpack('>H', self.rfile.read(2))[0] if size == 126 else struct.unpack('>Q', self.rfile.read(8))[0] if size == 127 else size
-                    took = b'%d' % len(self.rfile.read(4 + size)[4:]); self.wfile.write(bytes([0x81, len(took)]) + took); self.wfile.flush()
-                while self.connection.recv(1000): pass
-            except OSError: pass
+                if query == 'dumb': EVENTS.setdefault('dumb', threading.Event()).wait(60)
+                elif query == 'bye':
+                    self.wfile.write(b'\x88\x05' + struct.pack('>H', 4001) + b'bye'); self.wfile.flush(); kind, _, code = frame()
+                    if kind == 8 and code[:2] == struct.pack('>H', 4001): happened('echoed')
+                elif query in ('rude', 'ruder'):
+                    if query == 'ruder': time.sleep(1)
+                    self.wfile.write(b'\x88\x05' + struct.pack('>H', 4001) + b'bye'); self.wfile.flush()
+                    if query == 'ruder': self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0)); self.connection.close()
+                elif query in ('late', 'slow', 'slower'):
+                    kind, size, code = frame(1 << 40 if query == 'slower' else 8 << 20)
+                    if query == 'slow' and kind == 2 and size == 1 << 24: happened('took'); kind, size, code = frame()
+                    if query == 'late': time.sleep(2)
+                    if kind == 8: self.wfile.write(bytes([0x88, len(code[:2])]) + code[:2]); self.wfile.flush()
+                else:
+                    if query == 'takes': took = b'%d' % frame()[1]; self.wfile.write(bytes([0x81, len(took)]) + took); self.wfile.flush()
+                    while (kind := frame()[0]) != 8 or query == 'deaf': pass
+            except (OSError, struct.error): pass
             waiting.remove(self)
-        elif path == '/heavy': # a file of N bytes as fast as it is taken; /after?heavy comes when the last of them has gone
+        elif path == '/heavy': # a file of N bytes as fast as it is taken; /after?heavyN comes when the last of them has gone
             self.send_response(200); self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Disposition', 'attachment; filename="heavy.txt"'); self.send_header('Content-Length', query); self.end_headers(); left = int(query)
             try:
                 while left: left -= self.wfile.write(b'h' * min(left, 1 << 20))
             except OSError: return
-            EVENTS.setdefault('heavy', threading.Event()).set()
+            EVENTS.setdefault('heavy' + query, threading.Event()).set()
         elif path == '/shared': self.say(PAGE % 'shared', ('Access-Control-Allow-Origin', '*'))
         elif path == '/takes.js':
             body = f'const names = {int(query)};'.encode() + b'''
@@ -115,8 +149,8 @@ if (how === 'worker') navigator.serviceWorker.register(`takes.js?${names}`);
 for (let n = 1; n <= names && how !== 'worker'; ++n) {
     for (let i = 0; i < 6; ++i) {
         if (how === 'asks') { fetch(`//take${n}.localhost:${location.port}${beside}waits?${i}`, { headers: { 'x-own': '1' } }).catch(() => { }); continue; }
-        if (how !== 'sockets') fetch(`//take${n}.localhost:${location.port}${beside}waits?${i}`, { mode: 'no-cors' }).catch(() => { });
-        if (how) held.push(new WebSocket(`ws://take${n}.localhost:${location.port}${beside}socket`));
+        if (how !== 'sockets' && how !== 'deaf') fetch(`//take${n}.localhost:${location.port}${beside}waits?${i}`, { mode: 'no-cors' }).catch(() => { });
+        if (how) held.push(new WebSocket(`ws://take${n}.localhost:${location.port}${beside}socket${how === 'deaf' ? '?deaf' : ''}`));
     }
 }
 if (parent !== window) (how === 'worker' ? navigator.serviceWorker.ready : Promise.resolve()).then(() => parent.postMessage('asked', '*'));
@@ -124,6 +158,8 @@ document.title = `takes ${visit}`; onclick = () => location = '/second.html';
 </script>''')
         elif path in ('/after', '/now'): # /after?NAME answers once somebody has asked for /now?NAME
             event = EVENTS.setdefault(query, threading.Event()); event.set() if path == '/now' else event.wait(120); self.say('now')
+        elif path == '/beat': BEATS[query] = time.monotonic(); self.say('beat')
+        elif path == '/since': self.say(str(int(time.monotonic() - BEATS.get(query, 0)))) # how many seconds ago somebody asked for /beat?NAME
         elif path == '/waiting': self.say(str(sum(one.of == self.of for one in list(waiting))) if query else PAGE % 'waiting' + '<script>setInterval(async () => { document.title = `${await (await fetch("waiting?n")).text()} wait`; }, 200)</script>')
         elif path == '/hoards':
             self.say(PAGE % 'hoards' + '<select style="position:absolute;left:20px;top:530px;width:300px;height:30px">' + ''.join(f'<option>number {n}' for n in range(1, 201)) + '''</select><script>
@@ -186,15 +222,16 @@ if (n < {int(query)}) {{ const a = document.createElement('a'); a.href = `/waits
             self.send_header(*(('Content-Disposition', 'attachment; filename="again.txt"') if again else ('Location', f'/keeps?{query},fresh'))); self.end_headers(); self.wfile.write(b'none' if again else b'')
         elif path == '/makes': # /makes?N[,SIZE[,U]]: its worker answers for /made with a file of SIZE (17,000) bytes, and says a length of N; or with what it gets from U; or never comes to an end (never); or sends a little every 5 ms (ever), or without a pause (flows); or has its server asked ahead, and waits for that answer first (ahead);
             # or asks for /now?NAME when it has given all of it (tells:NAME); or sends a thousand bytes, and the rest in parts when somebody has asked for /now?NAME (after:NAME): what it sends before its user has answered is kept and comes as one piece;
-            # or gives a thousand bytes at once and leaves much behind that nobody needs, for three seconds, and asks for /now?NAME then (plain:NAME, and bytes:NAME with a stream of bytes)
+            # or gives a thousand bytes at once and leaves much behind that nobody needs, for three seconds, and asks for /now?NAME then (plain:NAME, and bytes:NAME with a stream of bytes);
+            # or never comes to an end, and asks for /beat?NAME twice a second while its worker lives (beats:NAME)
             self.say(PAGE % 'makes' + f'<script>navigator.serviceWorker.register({json.dumps("/makes.js?" + urllib.parse.unquote(query))}).then(() => navigator.serviceWorker.ready).then(async one => {{ while (/,ahead$/.test(location.search) && !(await one.navigationPreload.getState()).enabled) await new Promise(done => setTimeout(done, 50)); document.title = "makes files"; }}).catch(error => document.title = error.name); onclick = () => location = "/made";</script>')
         elif path == '/makes.js':
             body = b'''const [told, size, lends] = location.search.slice(1).split(',');
 onactivate = event => event.waitUntil(Promise.all([clients.claim(), lends === 'ahead' ? registration.navigationPreload.enable() : 0]));
-const after = lends?.startsWith('after:') && lends.slice(6), tells = lends?.startsWith('tells:') && lends.slice(6), [, kind, litters] = /^(bytes|plain):(.+)$/.exec(lends) ?? [];
-const own = after || tells || litters || ['never', 'ever', 'flows'].includes(lends);
+const after = lends?.startsWith('after:') && lends.slice(6), tells = lends?.startsWith('tells:') && lends.slice(6), beats = lends?.startsWith('beats:') && lends.slice(6), [, kind, litters] = /^(bytes|plain):(.+)$/.exec(lends) ?? [];
+const own = after || tells || litters || beats || ['never', 'ever', 'flows'].includes(lends);
 const litter = () => { const end = performance.now() + 3000, more = () => { const heap = []; for (let i = 0; i < 1e5; ++i) heap.push({ i, next: [i] }); new Uint8Array(1 << 24); if (performance.now() < end) setTimeout(more, 10); else fetch(`/now?${litters}`); }; setTimeout(more, 10); };
-const makes = () => { const turn = new MessageChannel; let next; turn.port1.onmessage = () => next(); let left = +(size || 17000), sent = 0; const part = left > 1e6 ? 1 << 20 : 1000; return new Response(new ReadableStream({ type: kind === 'bytes' ? kind : undefined, start(stream) { if (litters) { stream.enqueue(new Uint8Array(1000).fill(119)); left -= 1000; litter(); } }, async pull(stream) { if (after && !sent++) { stream.enqueue(new Uint8Array(1000)); left -= 1000; return; } if (after && sent === 2) await fetch(`/after?${after}`); if (lends === 'never' && left < 5000) return new Promise(() => { }); if (lends === 'flows') return new Promise(done => { next = () => { for (let i = 0; i < 50; ++i) stream.enqueue(new Uint8Array(10)); done(); }; turn.port2.postMessage(0); }); if (lends === 'ever') return new Promise(done => setTimeout(() => { stream.enqueue(new Uint8Array(1000)); done(); }, 5)); const now = Math.min(left, part); stream.enqueue(new Uint8Array(now).fill(119)); left -= now; if (!left) { stream.close(); if (tells) fetch(`/now?${tells}`); } } }),
+const makes = () => { if (beats) setInterval(() => fetch(`/beat?${beats}`), 500); const turn = new MessageChannel; let next; turn.port1.onmessage = () => next(); let left = +(size || 17000), sent = 0; const part = left > 1e6 ? 1 << 20 : 1000; return new Response(new ReadableStream({ type: kind === 'bytes' ? kind : undefined, start(stream) { if (litters) { stream.enqueue(new Uint8Array(1000).fill(119)); left -= 1000; litter(); } }, async pull(stream) { if (after && !sent++) { stream.enqueue(new Uint8Array(1000)); left -= 1000; return; } if (after && sent === 2) await fetch(`/after?${after}`); if ((lends === 'never' || beats) && left < 5000) return new Promise(() => { }); if (lends === 'flows') return new Promise(done => { next = () => { for (let i = 0; i < 50; ++i) stream.enqueue(new Uint8Array(10)); done(); }; turn.port2.postMessage(0); }); if (lends === 'ever') return new Promise(done => setTimeout(() => { stream.enqueue(new Uint8Array(1000)); done(); }, 5)); const now = Math.min(left, part); stream.enqueue(new Uint8Array(now).fill(119)); left -= now; if (!left) { stream.close(); if (tells) fetch(`/now?${tells}`); } } }),
     { headers: { 'Content-Type': 'text/plain', 'Content-Disposition': 'attachment; filename="made.txt"', 'Content-Length': told } }); };
 onfetch = event => { if (new URL(event.request.url).pathname === '/made') event.respondWith(lends === 'ahead' ? event.preloadResponse.then(makes) : lends && !own ? fetch(lends) : makes()); };'''
             self.send_response(200); self.send_header('Content-Type', 'text/javascript'); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
@@ -415,6 +452,7 @@ field.onchange = async () => {
 counted = { }
 waiting = []
 EVENTS = {}
+BEATS = {}
 seen = set()
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True; request_queue_size = 256 # /takes asks for more at once than the five that wait otherwise
