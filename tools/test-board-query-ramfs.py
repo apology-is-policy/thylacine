@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fast, synthetic packaging checks. No cargo build, emulator or block device."""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import struct
@@ -171,13 +172,20 @@ class Diagnostic(unittest.TestCase):
         self.assertFalse(os.path.lexists(self.output))
 
     def test_build_selection(self):
-        with patch.object(subprocess, "run") as run:
+        commit, home = "8b" * 20, Path.home()
+        said = {"-Vv": f"rustc 1.0\ncommit-hash: {commit}\nhost: here\n", "-V": "cargo 1.0\n", "sysroot": f"{home}/rust\n"}
+
+        def answer(command, **how):
+            return subprocess.CompletedProcess(command, 0, said.get(command[-1]))
+
+        with patch.object(subprocess, "run", side_effect=answer) as run:
             out = query.link(self.root)
         self.assertEqual(out, self.root / "aarch64-unknown-none/release")
-        prepare, compiler, cargo, drivers, diagnostic = run.call_args_list
+        prepare, compiler, cargo, sysroot, drivers, diagnostic = run.call_args_list
+        self.assertEqual(sysroot.args[0], [os.environ.get("RUSTC", "rustc"), "--print", "sysroot"])
         self.assertEqual(compiler.args[0], [os.environ.get("RUSTC", "rustc"), "-Vv"])
         self.assertEqual(cargo.args[0], ["cargo", "-V"])
-        for call in (compiler, cargo):
+        for call in (compiler, cargo, sysroot):
             self.assertEqual(call.kwargs["cwd"], query.ROOT / "usr")
         self.assertEqual(prepare.args[0][-1].name, "patch-crates.py")
         for call in run.call_args_list:
@@ -191,6 +199,13 @@ class Diagnostic(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--target-dir")+1], self.root)
             self.assertEqual(cmd[cmd.index("--target")+1], "aarch64-unknown-none")
             self.assertEqual(call.kwargs["cwd"], query.ROOT / "usr")
+            # The last one that fits is taken, and the library may lie in the home.
+            flags = json.loads(cmd[cmd.index("--config")+1].split("rustflags=", 1)[1])
+            self.assertEqual(flags[0], f"--remap-path-prefix={home}=/build")
+            self.assertTrue(flags[-1].endswith(f"/rust/lib/rustlib/src/rust=/rustc/{commit}"), flags)
+        said["-Vv"] = "rustc 1.0\ncommit-hash: unknown\n"
+        with patch.object(subprocess, "run", side_effect=answer), self.assertRaisesRegex(ValueError, "which commit"):
+            query.link(self.root)
         self.assertEqual(drivers.args[0][-5:], ["-p", "board-first", "-p", "board-owner", "--bins"])
         self.assertEqual(diagnostic.args[0][-4:], ["-p", "warden", "--example", "cm4-query"])
 

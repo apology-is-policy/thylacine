@@ -6,12 +6,16 @@
 //! byte. Until then it says what it compared, and not that the card is good.
 #![cfg_attr(not(test), no_std)]
 
+extern crate alloc;
+
 use core::fmt::Arguments;
 
 #[cfg(test)]
 mod tests;
 /// The program that writes as well, on what this one has.
 pub mod write;
+/// The program that lets Stratum's server have the card, and writes files.
+pub mod pool;
 
 pub const SECOND: u64 = 1_000_000_000;
 /// The Warden gives the owner and cardfs 10 s each to start, then 8 s to confirm the slot before publication.
@@ -24,6 +28,8 @@ pub const ENDING: u64 = 60 * SECOND;
 pub const OUTLIVING: u32 = 50;
 
 pub const SECTOR: usize = 512;
+/// What stands for a descriptor that is not open (EBADF). With -1 the kernel would look for a name among this machine's own files (T_WALK_OPEN_FROM_ROOT).
+pub const SHUT: i64 = -9;
 /// The partitions of the card, as its table numbers them.
 pub const PARTS: [u32; 2] = [2, 3];
 /// Fewer than this and the plan's reads would lie over each other.
@@ -111,6 +117,7 @@ pub struct Others {
     pub owner: bool,
 }
 
+/// What the machine gives without a wait for any server.
 pub trait World {
     /// 0 from a clock that cannot be read.
     fn now(&mut self) -> u64;
@@ -124,7 +131,11 @@ pub trait World {
     fn others(&mut self) -> Option<Others>;
     /// What the Warden has written, without waiting for it.
     fn hear(&mut self, into: &mut [u8]) -> Heard;
-    /// One session with the card's server. It takes no other in its life.
+}
+
+/// The session with the card's server. Each of these calls waits for what that one answers.
+pub trait Session: World {
+    /// The only one that the server takes in its life.
     fn attach(&mut self) -> bool;
     /// The errno of an open for writing, and 0 of one that worked.
     fn open_to_write(&mut self, which: usize) -> i64;
@@ -227,7 +238,7 @@ pub fn plan(card: &Card, which: usize, mut each: impl FnMut(u64, usize) -> Optio
 }
 
 /// `room` is what one read asks for at the most.
-pub fn once(card: Option<Card>, room: &mut [u8], w: &mut impl World) -> bool {
+pub fn once(card: Option<Card>, room: &mut [u8], w: &mut impl Session) -> bool {
     w.say(format_args!("this machine runs from memory. The Warden is started once, the card is read and never written."));
     let mut seen = Watched { served: None, left: None };
     let good = match card {
@@ -305,7 +316,7 @@ fn alone(seen: Watched, w: &mut impl World) {
     w.say(format_args!("{what}{open}"))
 }
 
-fn all(card: &Card, room: &mut [u8], w: &mut impl World, seen: &mut Watched) -> Option<u64> {
+fn all(card: &Card, room: &mut [u8], w: &mut impl Session, seen: &mut Watched) -> Option<u64> {
     let mut until = timely!(w, Until::new(w, STARTING));
     if !w.start() {
         void!(w, "the Warden cannot be started.");
@@ -325,7 +336,7 @@ fn all(card: &Card, room: &mut [u8], w: &mut impl World, seen: &mut Watched) -> 
 }
 
 /// The session is closed, and what was found counts when the Warden ends well behind that.
-fn ends<T>(read: Option<T>, seen: &mut Watched, until: &mut Until, w: &mut impl World) -> Option<T> {
+fn ends<T>(read: Option<T>, seen: &mut Watched, until: &mut Until, w: &mut impl Session) -> Option<T> {
     // The close ends the server, so whoever is to have ended by itself is looked for before. When the reading went wrong, the Warden
     // may be about to end, and its end may be seen a moment later than the server's.
     let kept = matches!(w.look(), Seen::Runs);
@@ -389,7 +400,7 @@ fn hears(word: &Word, end: bool, until: &mut Until, w: &mut impl World) -> Optio
     }
 }
 
-fn sizes(card: &Card, until: &mut Until, w: &mut impl World) -> Option<()> {
+fn sizes(card: &Card, until: &mut Until, w: &mut impl Session) -> Option<()> {
     for (which, part) in PARTS.iter().enumerate() {
         let e = w.open_to_write(which);
         timely!(w, until.look(w));
@@ -406,7 +417,7 @@ fn sizes(card: &Card, until: &mut Until, w: &mut impl World) -> Option<()> {
 }
 
 /// How many bytes were compared, if none was wrong.
-fn compare(card: &Card, room: &mut [u8], until: &mut Until, w: &mut impl World) -> Option<u64> {
+fn compare(card: &Card, room: &mut [u8], until: &mut Until, w: &mut impl Session) -> Option<u64> {
     let (mut places, mut bytes, mut wrong) = (0u32, 0u64, 0u32);
     for (which, part) in PARTS.iter().enumerate() {
         let size = card.sectors[which] * SECTOR as u64;

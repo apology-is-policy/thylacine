@@ -65,7 +65,7 @@ because the substrate is swept as harness prose rather than as owned translation
 units — see [[sub-substrate-gates]] and its siblings.
 
 <!-- generated:begin -->
-**933 owned · 32 unowned · 965 files (96% owned) · ~5551 unswept lines.**
+**940 owned · 33 unowned · 973 files (96% owned) · ~5794 unswept lines.**
 
 Excluded as harness and counted here rather than dropped: **112 files, ~58732 lines** (probes, smokes, benches, torture and the `u-test` family — programs whose purpose is to exercise the system, swept as harness prose like `tools/`).
 
@@ -75,6 +75,7 @@ Excluded as harness and counted here rather than dropped: **112 files, ~58732 li
 | usr/pouch-hello | 32 | 12 | 1640 |
 | kernel | 216 | 10 | 1249 |
 | usr/gl-sdl-prove | 0 | 1 | 333 |
+| usr/board-read | 12 | 1 | 243 |
 | usr/libthyla-rs | 41 | 1 | 196 |
 | usr/corvus | 9 | 1 | 134 |
 | usr/lib | 149 | 1 | 72 |
@@ -84,7 +85,6 @@ Excluded as harness and counted here rather than dropped: **112 files, ~58732 li
 | usr/aurora | 5 | 0 | 0 |
 | usr/board-first | 2 | 0 | 0 |
 | usr/board-owner | 7 | 0 | 0 |
-| usr/board-read | 5 | 0 | 0 |
 | usr/boosty | 15 | 0 | 0 |
 | usr/card-notice | 4 | 0 | 0 |
 | usr/cardfs | 4 | 0 | 0 |
@@ -148,6 +148,7 @@ Excluded as harness and counted here rather than dropped: **112 files, ~58732 li
 | usr/pouch-hello/pouch-hello-pty.c | 296 |
 | kernel/include/thylacine/spinlock.h | 292 |
 | kernel/include/thylacine/smp.h | 275 |
+| usr/board-read/src/pool/work_tests.rs | 243 |
 | usr/ports/rust/r1-hello/src/main.rs | 233 |
 | usr/lib/libthyla-rs/src/sync.rs | 196 |
 | usr/pouch-hello/pouch-hello-sodium.c | 196 |
