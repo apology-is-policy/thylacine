@@ -9677,3 +9677,882 @@ index 4a1fa4846f..a44e770ac6 100644
 -- 
 2.43.0
 
+diff --git a/Source/WebCore/Modules/fetch/FetchLoader.h b/Source/WebCore/Modules/fetch/FetchLoader.h
+index 222e7be323..e0f5b5b03f 100644
+--- a/Source/WebCore/Modules/fetch/FetchLoader.h
++++ b/Source/WebCore/Modules/fetch/FetchLoader.h
+@@ -58,6 +58,13 @@ public:
+     void stop();
+ 
+     bool isStarted() const { return m_isStarted; }
++#if PLATFORM(THYLACINE)
++    void setWaitingForFetchDecision(bool waiting)
++    {
++        if (RefPtr loader = m_loader)
++            loader->setWaitingForFetchDecision(waiting);
++    }
++#endif
+ 
+     // ThreadableLoaderClient.
+     void ref() const final { RefCounted::ref(); }
+diff --git a/Source/WebCore/Modules/fetch/FetchResponse.cpp b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+index 2914bb74cb..045efbcabf 100644
+--- a/Source/WebCore/Modules/fetch/FetchResponse.cpp
++++ b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+@@ -587,6 +587,14 @@ void FetchResponse::closeStream()
+     m_readableStreamSource = nullptr;
+ }
+ 
++#if PLATFORM(THYLACINE)
++void FetchResponse::setWaitingForFetchDecision(bool waiting)
++{
++    if (RefPtr loader = m_loader)
++        loader->setWaitingForFetchDecision(waiting);
++}
++
++#endif
+ void FetchResponse::cancelStream()
+ {
+     if (isAllowedToRunScript() && hasReadableStreamBody()) {
+diff --git a/Source/WebCore/Modules/fetch/FetchResponse.h b/Source/WebCore/Modules/fetch/FetchResponse.h
+index 2e2178001e..4aa03f1dec 100644
+--- a/Source/WebCore/Modules/fetch/FetchResponse.h
++++ b/Source/WebCore/Modules/fetch/FetchResponse.h
+@@ -110,6 +110,7 @@ public:
+     void cancelStream();
+ #if PLATFORM(THYLACINE)
+     void visitBodyInGCThread(JSC::AbstractSlotVisitor&);
++    void setWaitingForFetchDecision(bool);
+ #endif
+ 
+     WEBCORE_EXPORT ResourceResponse resourceResponse() const;
+@@ -171,6 +172,13 @@ private:
+         void consumeDataByChunk(ConsumeDataByChunkCallback&&);
+ 
+         bool hasLoader() const { return !!m_loader; }
++#if PLATFORM(THYLACINE)
++        void setWaitingForFetchDecision(bool waiting)
++        {
++            if (RefPtr loader = m_loader)
++                loader->setWaitingForFetchDecision(waiting);
++        }
++#endif
+ 
+         RefPtr<FragmentedSharedBuffer> startStreaming();
+         NotificationCallback takeNotificationCallback() { return WTF::move(m_responseCallback); }
+diff --git a/Source/WebCore/loader/LoaderStrategy.h b/Source/WebCore/loader/LoaderStrategy.h
+index 19abf74e5f..4aa5007aa7 100644
+--- a/Source/WebCore/loader/LoaderStrategy.h
++++ b/Source/WebCore/loader/LoaderStrategy.h
+@@ -32,6 +32,9 @@
+ #include <WebCore/ResourceLoaderIdentifier.h>
+ #include <WebCore/ResourceLoaderOptions.h>
+ #include <WebCore/StoredCredentialsPolicy.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/CallbackAggregator.h>
++#endif
+ #include <wtf/CheckedRef.h>
+ #include <wtf/Forward.h>
+ 
+@@ -68,6 +71,9 @@ public:
+ 
+     virtual void remove(ResourceLoader*) = 0;
+     virtual void setDefersLoading(ResourceLoader&, bool) = 0;
++#if PLATFORM(THYLACINE)
++    virtual RefPtr<MainRunLoopCallbackAggregator> dataReceipt(ResourceLoaderIdentifier) const { return nullptr; }
++#endif
+     virtual void crossOriginRedirectReceived(ResourceLoader*, const URL& redirectURL) = 0;
+ 
+     virtual void servePendingRequests(ResourceLoadPriority minimumPriority = ResourceLoadPriority::VeryLow) = 0;
+diff --git a/Source/WebCore/loader/ThreadableLoader.h b/Source/WebCore/loader/ThreadableLoader.h
+index 4758290dd8..dfae64ae7e 100644
+--- a/Source/WebCore/loader/ThreadableLoader.h
++++ b/Source/WebCore/loader/ThreadableLoader.h
+@@ -78,6 +78,9 @@ namespace WebCore {
+         static RefPtr<ThreadableLoader> create(ScriptExecutionContext&, ThreadableLoaderClient&, ResourceRequest&&, const ThreadableLoaderOptions&, String&& referrer = String(), String&& taskMode = { });
+ 
+         virtual void computeIsDone() = 0;
++#if PLATFORM(THYLACINE)
++        virtual void setWaitingForFetchDecision(bool) { }
++#endif
+         virtual void cancel() = 0;
+ 
+         static void logError(ScriptExecutionContext&, const ResourceError&, const String&);
+diff --git a/Source/WebCore/loader/ThreadableLoaderClientWrapper.h b/Source/WebCore/loader/ThreadableLoaderClientWrapper.h
+index ff1873f7e4..263a153dcd 100644
+--- a/Source/WebCore/loader/ThreadableLoaderClientWrapper.h
++++ b/Source/WebCore/loader/ThreadableLoaderClientWrapper.h
+@@ -31,6 +31,10 @@
+ #pragma once
+ 
+ #include "ThreadableLoaderClient.h"
++#if PLATFORM(THYLACINE)
++#include <wtf/CallbackAggregator.h>
++#include <wtf/Vector.h>
++#endif
+ #include <wtf/Ref.h>
+ #include <wtf/ThreadSafeRefCounted.h>
+ 
+@@ -47,8 +51,28 @@ public:
+     {
+         m_done = true;
+         m_client = nullptr;
++#if PLATFORM(THYLACINE)
++        setWaitingForFetchDecision(false);
++#endif
+     }
+ 
++#if PLATFORM(THYLACINE)
++    // Worker thread only. A task may have crossed the main thread while
++    // the fetch event was deciding whether to pass this response on.
++    void didReceiveDataReceipt(Ref<MainRunLoopCallbackAggregator>&& receipt)
++    {
++        if (m_waitingForFetchDecision && !m_done)
++            m_heldReceipts.append(WTF::move(receipt));
++    }
++
++    void setWaitingForFetchDecision(bool waiting)
++    {
++        m_waitingForFetchDecision = waiting;
++        if (!waiting)
++            m_heldReceipts.clear();
++    }
++
++#endif
+     bool done() const
+     {
+         return m_done;
+@@ -100,6 +124,10 @@ protected:
+     WeakPtr<ThreadableLoaderClient> m_client;
+     String m_initiator;
+     bool m_done { false };
++#if PLATFORM(THYLACINE)
++    bool m_waitingForFetchDecision { false };
++    Vector<Ref<MainRunLoopCallbackAggregator>> m_heldReceipts;
++#endif
+ };
+ 
+ inline ThreadableLoaderClientWrapper::ThreadableLoaderClientWrapper(ThreadableLoaderClient& client, const String& initiator)
+diff --git a/Source/WebCore/loader/WorkerThreadableLoader.cpp b/Source/WebCore/loader/WorkerThreadableLoader.cpp
+index 0e018f610d..ce6d0d299b 100644
+--- a/Source/WebCore/loader/WorkerThreadableLoader.cpp
++++ b/Source/WebCore/loader/WorkerThreadableLoader.cpp
+@@ -37,6 +37,10 @@
+ #include "Document.h"
+ #include "DocumentThreadableLoader.h"
+ #include "InspectorInstrumentation.h"
++#if PLATFORM(THYLACINE)
++#include "LoaderStrategy.h"
++#include "PlatformStrategies.h"
++#endif
+ #include "Performance.h"
+ #include "ResourceError.h"
+ #include "ResourceRequest.h"
+@@ -253,6 +257,11 @@ void WorkerThreadableLoader::MainThreadBridge::didSendData(unsigned long long by
+ 
+ void WorkerThreadableLoader::MainThreadBridge::didReceiveResponse(ScriptExecutionContextIdentifier mainContextIdentifier, std::optional<ResourceLoaderIdentifier> identifier, const ResourceResponse& response)
+ {
++#if PLATFORM(THYLACINE)
++    // The local worker request identifier is for the inspector. Only the
++    // main loader's identifier names the resource delivering this data.
++    m_mainResourceIdentifier = identifier;
++#endif
+     ScriptExecutionContext::postTaskForModeToWorkerOrWorklet(m_contextIdentifier, [workerClientWrapper = m_workerClientWrapper, workerRequestIdentifier = m_workerRequestIdentifier, mainContextIdentifier, identifier, responseData = response.crossThreadData()] (ScriptExecutionContext& context) mutable {
+         ASSERT(context.isWorkerGlobalScope() || context.isWorkletGlobalScope());
+         auto response = ResourceResponse::fromCrossThreadData(WTF::move(responseData));
+@@ -264,9 +273,20 @@ void WorkerThreadableLoader::MainThreadBridge::didReceiveResponse(ScriptExecutio
+ 
+ void WorkerThreadableLoader::MainThreadBridge::didReceiveData(const SharedBuffer& data)
+ {
++#if PLATFORM(THYLACINE)
++    RefPtr<MainRunLoopCallbackAggregator> receipt;
++    if (m_mainResourceIdentifier)
++        receipt = platformStrategies()->loaderStrategy()->dataReceipt(*m_mainResourceIdentifier);
++    ScriptExecutionContext::postTaskForModeToWorkerOrWorklet(m_contextIdentifier, [workerClientWrapper = m_workerClientWrapper, workerRequestIdentifier = m_workerRequestIdentifier, buffer = Ref { data }, receipt = WTF::move(receipt)] (ScriptExecutionContext& context) mutable {
++#else
+     ScriptExecutionContext::postTaskForModeToWorkerOrWorklet(m_contextIdentifier, [workerClientWrapper = m_workerClientWrapper, workerRequestIdentifier = m_workerRequestIdentifier, buffer = Ref { data }] (ScriptExecutionContext& context) {
++#endif
+         ASSERT(context.isWorkerGlobalScope() || context.isWorkletGlobalScope());
+         workerClientWrapper->didReceiveData(buffer);
++#if PLATFORM(THYLACINE)
++        if (receipt)
++            workerClientWrapper->didReceiveDataReceipt(receipt.releaseNonNull());
++#endif
+         if (auto* serviceWorkerGlobalScope = dynamicDowncast<ServiceWorkerGlobalScope>(context))
+             InspectorInstrumentation::didReceiveData(*serviceWorkerGlobalScope, workerRequestIdentifier, buffer);
+     }, m_taskMode);
+diff --git a/Source/WebCore/loader/WorkerThreadableLoader.h b/Source/WebCore/loader/WorkerThreadableLoader.h
+index 88feab601b..93c92f5cf5 100644
+--- a/Source/WebCore/loader/WorkerThreadableLoader.h
++++ b/Source/WebCore/loader/WorkerThreadableLoader.h
+@@ -60,6 +60,9 @@ public:
+     ~WorkerThreadableLoader();
+ 
+     void cancel() override;
++#if PLATFORM(THYLACINE)
++    void setWaitingForFetchDecision(bool waiting) final { m_workerClientWrapper->setWaitingForFetchDecision(waiting); }
++#endif
+ 
+     bool done() const { return m_workerClientWrapper->done(); }
+     void notifyIsDone(bool isDone);
+@@ -129,6 +132,9 @@ private:
+         // For use on the main thread.
+         String m_taskMode;
+         ResourceLoaderIdentifier m_workerRequestIdentifier;
++#if PLATFORM(THYLACINE)
++        std::optional<ResourceLoaderIdentifier> m_mainResourceIdentifier;
++#endif
+         ScriptExecutionContextIdentifier m_contextIdentifier;
+     };
+ 
+diff --git a/Source/WebCore/platform/network/curl/CurlRequest.cpp b/Source/WebCore/platform/network/curl/CurlRequest.cpp
+index 0f43c9a69d..8ccdaaec3b 100644
+--- a/Source/WebCore/platform/network/curl/CurlRequest.cpp
++++ b/Source/WebCore/platform/network/curl/CurlRequest.cpp
+@@ -39,6 +39,9 @@
+ #include <wtf/CrossThreadCopier.h>
+ #include <wtf/Language.h>
+ #include <wtf/MainThread.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/SetForScope.h>
++#endif
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/text/MakeString.h>
+ 
+@@ -392,6 +395,15 @@ size_t CurlRequest::didReceiveData(std::span<const uint8_t> receivedData)
+         return CURL_WRITEFUNC_PAUSE;
+     }
+ 
++#if PLATFORM(THYLACINE)
++    // A paused write is replayed by curl. Charge it and update metrics
++    // only on acceptance. Header and multipart pauses are independent.
++    if (!receivedData.empty() && m_unconsumedBatches == maxDataBatches) {
++        m_dataPaused = true;
++        return CURL_WRITEFUNC_PAUSE;
++    }
++
++#endif
+     m_totalReceivedSize += receivedData.size();
+ 
+     if (receivedData.size()) {
+@@ -404,15 +416,59 @@ size_t CurlRequest::didReceiveData(std::span<const uint8_t> receivedData)
+                 return 0;
+ #endif
+         } else {
++#if PLATFORM(THYLACINE)
++            bool endOfBatch = false;
++            if (m_boundDataDelivery) {
++                m_batchBytes += receivedData.size();
++                if (++m_batchChunks == 64 || m_batchBytes >= 256 * 1024) {
++                    ++m_unconsumedBatches;
++                    m_batchBytes = 0;
++                    m_batchChunks = 0;
++                    endOfBatch = true;
++                }
++            }
++            callClient([buffer = SharedBuffer::create(receivedData), endOfBatch](CurlRequest& request, CurlRequestClient& client) mutable {
++                RefPtr<MainRunLoopCallbackAggregator> receipt;
++                if (endOfBatch) {
++                    receipt = MainRunLoopCallbackAggregator::create([request = Ref { request }] {
++                        if (!request->isCompletedOrCancelled())
++                            request->consumeDataBatch();
++                    });
++                }
++                SetForScope currentReceipt(request.m_dataReceipt, WTF::move(receipt));
++                client.curlDidReceiveData(request, WTF::move(buffer));
++            });
++#else
+             callClient([buffer = SharedBuffer::create(receivedData)](CurlRequest& request, CurlRequestClient& client) mutable {
+                 client.curlDidReceiveData(request, WTF::move(buffer));
+             });
++#endif
+         }
+     }
+ 
+     return receivedData.size();
+ }
+ 
++#if PLATFORM(THYLACINE)
++void CurlRequest::consumeDataBatch()
++{
++    ASSERT(isMainThread());
++    runOnWorkerThreadIfRequired([this, protectedThis = Ref { *this }] {
++        if (isCompletedOrCancelled() || !m_curlHandle)
++            return;
++        ASSERT(m_unconsumedBatches);
++        --m_unconsumedBatches;
++        // Unpausing may synchronously enter the write callback and pause
++        // again. Do not clear the new pause on return.
++        if (std::exchange(m_dataPaused, false)) {
++            auto result = m_curlHandle->pause(CURLPAUSE_CONT);
++            if (result != CURLE_OK)
++                CurlContext::singleton().scheduler().didFailToResume(this, result);
++        }
++    });
++}
++
++#endif
+ void CurlRequest::didReceiveHeaderFromMultipart(Vector<String>&& headers)
+ {
+     if (isCompletedOrCancelled())
+diff --git a/Source/WebCore/platform/network/curl/CurlRequest.h b/Source/WebCore/platform/network/curl/CurlRequest.h
+index d001c0eef3..38f5192cf4 100644
+--- a/Source/WebCore/platform/network/curl/CurlRequest.h
++++ b/Source/WebCore/platform/network/curl/CurlRequest.h
+@@ -32,6 +32,9 @@
+ #include "CurlResponse.h"
+ #include "ProtectionSpace.h"
+ #include "ResourceRequest.h"
++#if PLATFORM(THYLACINE)
++#include <wtf/CallbackAggregator.h>
++#endif
+ #include <wtf/MonotonicTime.h>
+ #include <wtf/Noncopyable.h>
+ #include <wtf/TZoneMalloc.h>
+@@ -76,6 +79,8 @@ public:
+         m_isUserNavigation = navigation;
+     }
+     bool isWaitingForConnection() const { return m_waitingForConnection; }
++    void boundDataDelivery() { m_boundDataDelivery = true; }
++    RefPtr<MainRunLoopCallbackAggregator> dataReceipt() const { return m_dataReceipt; }
+ #endif
+     WEBCORE_EXPORT void cancel();
+ 
+@@ -169,6 +174,20 @@ private:
+     uint64_t m_connectionPage { 0 };
+     bool m_isUserNavigation { false };
+     bool m_waitingForConnection { false };
++
++    // Set before the scheduler publishes this request to its thread.
++    bool m_boundDataDelivery { false };
++    // Only the main thread sees this receipt, during the client callback.
++    RefPtr<MainRunLoopCallbackAggregator> m_dataReceipt;
++
++    // Curl thread only. Bound both byte count and the number of queued
++    // callbacks, even when a server writes one byte at a time.
++    static constexpr unsigned maxDataBatches = 8;
++    unsigned m_unconsumedBatches { 0 };
++    unsigned m_batchChunks { 0 };
++    size_t m_batchBytes { 0 };
++    bool m_dataPaused { false };
++    void consumeDataBatch();
+ #endif
+     bool m_didReceiveResponse { false };
+     bool m_didNotifyResponse { false };
+diff --git a/Source/WebCore/platform/network/curl/CurlRequestScheduler.h b/Source/WebCore/platform/network/curl/CurlRequestScheduler.h
+index c40a375414..99b7bc1770 100644
+--- a/Source/WebCore/platform/network/curl/CurlRequestScheduler.h
++++ b/Source/WebCore/platform/network/curl/CurlRequestScheduler.h
+@@ -199,6 +199,15 @@ public:
+     void cancel(CurlRequestSchedulerClient*);
+ 
+     void callOnWorkerThread(Function<void()>&&);
++#if PLATFORM(THYLACINE)
++    // A resume runs in executeTasks(), before the potentially infinite
++    // poll. Wake that poll to run the ordinary queued handle removal.
++    void didFailToResume(CurlRequestSchedulerClient* client, CURLcode error)
++    {
++        completeTransfer(client, error);
++        wakeUpThreadIfPossible();
++    }
++#endif
+ 
+ private:
+     void startOrWakeUpThread();
+diff --git a/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp b/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
+index 10f59fbcc4..861050ce64 100644
+--- a/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
++++ b/Source/WebCore/workers/service/context/ServiceWorkerFetch.cpp
+@@ -129,19 +129,25 @@ static void processResponse(Ref<Client>&& client, Expected<Ref<FetchResponse>, s
+     }
+ 
+ #if PLATFORM(THYLACINE)
+-    if (auto key = client->awaitingDecision(); key && response->hasReadableStreamBody()) {
++    if (auto key = client->awaitingDecision(); key && response->isBodyReceivedByChunk()) {
+         // Publish the continuation before the headers. The answer can come
+         // straight back on the IPC queue. Only the worker touches this body.
+         RefPtr scope = dynamicDowncast<ServiceWorkerGlobalScope>(response->scriptExecutionContext());
+         if (!scope || !scope->deferFetchBody(*key, client.get(), [response = response.copyRef()] {
+-            protect(response->body().consumer())->startReading();
++            response->setWaitingForFetchDecision(false);
++            if (response->hasReadableStreamBody())
++                protect(response->body().consumer())->startReading();
+         })) {
+             if (!client->isCancelled())
+                 client->didFail(FetchEvent::createResponseError(requestURL, "No fetch for this response"_s, ResourceError::IsSanitized::Yes));
+             response->cancelStream();
+             return;
+         }
+-        response->body().consumer().deferFirstRead();
++        // A passed-through fetch can have a network loader and no JS
++        // stream. Hold its delivery receipts until the destination exists.
++        response->setWaitingForFetchDecision(true);
++        if (response->hasReadableStreamBody())
++            response->body().consumer().deferFirstRead();
+     }
+ 
+ #endif
+diff --git a/Source/WebKit/NetworkProcess/NetworkDataTask.h b/Source/WebKit/NetworkProcess/NetworkDataTask.h
+index 653d296efe..47a37e7c6e 100644
+--- a/Source/WebKit/NetworkProcess/NetworkDataTask.h
++++ b/Source/WebKit/NetworkProcess/NetworkDataTask.h
+@@ -37,6 +37,9 @@
+ #include <WebCore/StoredCredentialsPolicy.h>
+ #include <pal/SessionID.h>
+ #include <wtf/AbstractRefCountedAndCanMakeWeakPtr.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/CallbackAggregator.h>
++#endif
+ #include <wtf/CheckedPtr.h>
+ #include <wtf/CompletionHandler.h>
+ #include <wtf/ThreadSafeWeakPtr.h>
+@@ -72,6 +75,9 @@ public:
+     virtual void didReceiveInformationalResponse(WebCore::ResourceResponse&&) { };
+     virtual void didReceiveResponse(WebCore::ResourceResponse&&, NegotiatedLegacyTLS, PrivateRelayed, ResponseCompletionHandler&&) = 0;
+     virtual void didReceiveData(const WebCore::SharedBuffer&) = 0;
++#if PLATFORM(THYLACINE)
++    virtual void didReceiveDataBatch(const WebCore::SharedBuffer& data, Ref<MainRunLoopCallbackAggregator>&&) { didReceiveData(data); }
++#endif
+     virtual void didCompleteWithError(const WebCore::ResourceError&, const WebCore::NetworkLoadMetrics&) = 0;
+     virtual void didSendData(uint64_t totalBytesSent, uint64_t totalBytesExpectedToSend) = 0;
+     virtual void wasBlocked() = 0;
+diff --git a/Source/WebKit/NetworkProcess/NetworkLoad.cpp b/Source/WebKit/NetworkProcess/NetworkLoad.cpp
+index b3e205566a..606d61d315 100644
+--- a/Source/WebKit/NetworkProcess/NetworkLoad.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkLoad.cpp
+@@ -298,6 +298,14 @@ void NetworkLoad::didReceiveData(const WebCore::SharedBuffer& buffer)
+     if (RefPtr client = m_client.get())
+         client->didReceiveBuffer(buffer);
+ }
++#if PLATFORM(THYLACINE)
++
++void NetworkLoad::didReceiveDataBatch(const WebCore::SharedBuffer& buffer, Ref<MainRunLoopCallbackAggregator>&& receipt)
++{
++    if (RefPtr client = m_client.get())
++        client->didReceiveBufferBatch(buffer, WTF::move(receipt));
++}
++#endif
+ 
+ void NetworkLoad::didCompleteWithError(const ResourceError& error, const WebCore::NetworkLoadMetrics& networkLoadMetrics)
+ {
+diff --git a/Source/WebKit/NetworkProcess/NetworkLoad.h b/Source/WebKit/NetworkProcess/NetworkLoad.h
+index dd02d37d4c..b878d34f5c 100644
+--- a/Source/WebKit/NetworkProcess/NetworkLoad.h
++++ b/Source/WebKit/NetworkProcess/NetworkLoad.h
+@@ -111,6 +111,9 @@ private:
+     void didReceiveInformationalResponse(WebCore::ResourceResponse&&) final;
+     void didReceiveResponse(WebCore::ResourceResponse&&, NegotiatedLegacyTLS, PrivateRelayed, ResponseCompletionHandler&&) final;
+     void didReceiveData(const WebCore::SharedBuffer&) final;
++#if PLATFORM(THYLACINE)
++    void didReceiveDataBatch(const WebCore::SharedBuffer&, Ref<MainRunLoopCallbackAggregator>&&) final;
++#endif
+     void didCompleteWithError(const WebCore::ResourceError&, const WebCore::NetworkLoadMetrics&) final;
+     void didSendData(uint64_t totalBytesSent, uint64_t totalBytesExpectedToSend) final;
+     void wasBlocked() final;
+diff --git a/Source/WebKit/NetworkProcess/NetworkLoadClient.h b/Source/WebKit/NetworkProcess/NetworkLoadClient.h
+index 2860a7b91d..7f72976ee6 100644
+--- a/Source/WebKit/NetworkProcess/NetworkLoadClient.h
++++ b/Source/WebKit/NetworkProcess/NetworkLoadClient.h
+@@ -26,6 +26,9 @@
+ #pragma once
+ 
+ #include <wtf/AbstractRefCountedAndCanMakeWeakPtr.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/CallbackAggregator.h>
++#endif
+ #include <wtf/CheckedPtr.h>
+ #include <wtf/Forward.h>
+ 
+@@ -59,6 +62,9 @@ public:
+     virtual void didReceiveInformationalResponse(WebCore::ResourceResponse&&) { };
+     virtual void didReceiveResponse(WebCore::ResourceResponse&&, PrivateRelayed, ResponseCompletionHandler&&) = 0;
+     virtual void didReceiveBuffer(const WebCore::FragmentedSharedBuffer&) = 0;
++#if PLATFORM(THYLACINE)
++    virtual void didReceiveBufferBatch(const WebCore::FragmentedSharedBuffer& data, Ref<MainRunLoopCallbackAggregator>&&) { didReceiveBuffer(data); }
++#endif
+     virtual void didFinishLoading(const WebCore::NetworkLoadMetrics&) = 0;
+     virtual void didFailLoading(const WebCore::ResourceError&) = 0;
+     virtual void didBlockAuthenticationChallenge() { };
+diff --git a/Source/WebKit/NetworkProcess/NetworkLoadParameters.h b/Source/WebKit/NetworkProcess/NetworkLoadParameters.h
+index 967dd055a7..346780e981 100644
+--- a/Source/WebKit/NetworkProcess/NetworkLoadParameters.h
++++ b/Source/WebKit/NetworkProcess/NetworkLoadParameters.h
+@@ -81,6 +81,7 @@ struct NetworkLoadParameters {
+     std::optional<WebCore::ProcessIdentifier> connectionOwner { };
+     std::optional<WebCore::NavigationIdentifier> connectionNavigation { };
+     bool connectionForBackgroundFetch { false };
++    bool boundDataDelivery { false };
+ #endif
+ };
+ 
+diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
+index b61fbe85ea..f04037a487 100644
+--- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
++++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.cpp
+@@ -90,6 +90,9 @@
+ #include <wtf/CallbackAggregator.h>
+ #include <wtf/CheckedArithmetic.h>
+ #include <wtf/Expected.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/SetForScope.h>
++#endif
+ #include <wtf/RunLoop.h>
+ #include <wtf/text/MakeString.h>
+ 
+@@ -458,6 +461,7 @@ void NetworkResourceLoader::startNetworkLoad(ResourceRequest&& request, FirstLoa
+     // The UI process named this peer when it made the connection. The
+     // loader's page proxy was checked against that peer's grants on receipt.
+     parameters.connectionOwner = connectionToWebProcess().webProcessIdentifier();
++    parameters.boundDataDelivery = !isSynchronous() && !isCrossOriginPrefetch();
+     if (isMainResource() && m_parameters.isMainFrameNavigation)
+         parameters.connectionNavigation = m_parameters.navigationID;
+ #endif
+@@ -654,6 +658,9 @@ void NetworkResourceLoader::cleanup(LoadResult result)
+     if (RefPtr networkLoad = std::exchange(m_networkLoad, nullptr))
+         networkLoad->clearClient();
+ 
++#if PLATFORM(THYLACINE)
++    m_dataReceipts.clear();
++#endif
+     // This will cause NetworkResourceLoader to be destroyed and therefore we do it last.
+     connection->didCleanupResourceLoader(*this);
+ }
+@@ -1264,6 +1271,29 @@ void NetworkResourceLoader::didReceiveBuffer(const WebCore::FragmentedSharedBuff
+     sendBuffer(buffer);
+ }
+ 
++#if PLATFORM(THYLACINE)
++void NetworkResourceLoader::didReceiveBufferBatch(const FragmentedSharedBuffer& buffer, Ref<MainRunLoopCallbackAggregator>&& receipt)
++{
++    ASSERT(!isSynchronous());
++    // The marker goes on the last chunk, including when a timer would
++    // normally hold that chunk until EOF. Waiting for EOF could deadlock.
++    SetForScope currentReceipt(m_currentReceipt, WTF::move(receipt));
++    didReceiveBuffer(buffer);
++    if (m_networkLoad && !m_bufferedData.isEmpty()) {
++        m_bufferingTimer.stop();
++        bufferingTimerFired();
++    }
++}
++
++void NetworkResourceLoader::didConsumeDataBatch(uint64_t batch)
++{
++    // Only this loader on this connection can return a receipt. A late
++    // or duplicate message cannot release a second place in the window.
++    if (batch && batch <= m_lastDataBatch)
++        m_dataReceipts.remove(batch);
++}
++
++#endif
+ void NetworkResourceLoader::didFinishLoading(const NetworkLoadMetrics& originalNetworkLoadMetrics)
+ {
+     // https://fetch.spec.whatwg.org/#navigation-tao-check
+@@ -2498,6 +2528,18 @@ void NetworkResourceLoader::sendDidReceiveDataMessage(const FragmentedSharedBuff
+     // default ledger rather than the network ledger here since the latter requires an entitlement.
+     auto data = IPC::SharedBufferReference { buffer };
+     data.transferOwnershipToReceiver(WebCore::MemoryLedger::Default);
++#if PLATFORM(THYLACINE)
++    if (m_currentReceipt) {
++        auto batch = ++m_lastDataBatch;
++        m_dataReceipts.add(batch, m_currentReceipt.releaseNonNull());
++        if (!send(Messages::WebResourceLoader::DidReceiveDataBatch(WTF::move(data), bytesTransferredOverNetwork, batch))) {
++            if (RefPtr load = m_networkLoad)
++                load->cancel();
++            didFailLoading(internalError(m_parameters.request.url()));
++        }
++        return;
++    }
++#endif
+     send(Messages::WebResourceLoader::DidReceiveData(WTF::move(data), bytesTransferredOverNetwork));
+ }
+ 
+diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.h b/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
+index 7da599d7e8..fb6ba4fde4 100644
+--- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
++++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.h
+@@ -46,6 +46,9 @@
+ #include <WebCore/SharedBuffer.h>
+ #include <WebCore/Timer.h>
+ #include <wtf/Deque.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/HashMap.h>
++#endif
+ #include <wtf/MonotonicTime.h>
+ #include <wtf/WeakPtr.h>
+ 
+@@ -144,6 +147,9 @@ public:
+     void didReceiveInformationalResponse(WebCore::ResourceResponse&&) final;
+     void didReceiveResponse(WebCore::ResourceResponse&&, PrivateRelayed, ResponseCompletionHandler&&) final;
+     void didReceiveBuffer(const WebCore::FragmentedSharedBuffer&) final;
++#if PLATFORM(THYLACINE)
++    void didReceiveBufferBatch(const WebCore::FragmentedSharedBuffer&, Ref<MainRunLoopCallbackAggregator>&&) final;
++#endif
+     void didFinishLoading(const WebCore::NetworkLoadMetrics&) final;
+     void didFailLoading(const WebCore::ResourceError&) final;
+     void didBlockAuthenticationChallenge() final;
+@@ -238,6 +244,9 @@ private:
+     void startNetworkLoad(WebCore::ResourceRequest&&, FirstLoad);
+     void restartNetworkLoad(WebCore::ResourceRequest&&, CompletionHandler<void(WebCore::ResourceRequest&&)>&&);
+     void continueDidReceiveResponse();
++#if PLATFORM(THYLACINE)
++    void didConsumeDataBatch(uint64_t);
++#endif
+     void didReceiveMainResourceResponse(const WebCore::ResourceResponse&);
+ 
+     enum class LoadResult {
+@@ -319,6 +328,11 @@ private:
+     WebCore::ResourceResponse m_response;
+ 
+     WebCore::SharedBufferBuilder m_bufferedData;
++#if PLATFORM(THYLACINE)
++    RefPtr<MainRunLoopCallbackAggregator> m_currentReceipt;
++    uint64_t m_lastDataBatch { 0 };
++    HashMap<uint64_t, Ref<MainRunLoopCallbackAggregator>> m_dataReceipts;
++#endif
+     unsigned m_redirectCount { 0 };
+ 
+     std::unique_ptr<SynchronousLoadData> m_synchronousLoadData;
+diff --git a/Source/WebKit/NetworkProcess/NetworkResourceLoader.messages.in b/Source/WebKit/NetworkProcess/NetworkResourceLoader.messages.in
+index c9dce48346..ab77bc53e4 100644
+--- a/Source/WebKit/NetworkProcess/NetworkResourceLoader.messages.in
++++ b/Source/WebKit/NetworkProcess/NetworkResourceLoader.messages.in
+@@ -27,4 +27,7 @@
+ ]
+ messages -> NetworkResourceLoader {
+     ContinueDidReceiveResponse()
++#if PLATFORM(THYLACINE)
++    DidConsumeDataBatch(uint64_t batch)
++#endif
+ }
+diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
+index 29de9c9bd7..9d7caa1633 100644
+--- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
++++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.cpp
+@@ -72,6 +72,7 @@ NetworkDataTaskCurl::NetworkDataTaskCurl(NetworkSession& session, NetworkDataTas
+ #if PLATFORM(THYLACINE)
+     , m_connectionOwner(parameters.connectionOwner)
+     , m_connectionNavigation(parameters.connectionNavigation)
++    , m_boundDataDelivery(parameters.boundDataDelivery)
+ #endif
+ {
+ #if PLATFORM(THYLACINE)
+@@ -174,6 +175,8 @@ void NetworkDataTaskCurl::startRequest()
+     if (!m_curlRequest)
+         return;
+     m_curlRequest->setConnectionOwner(m_connectionSender, m_connectionPage, m_userConnection);
++    if (m_boundDataDelivery && m_curlRequest->resourceRequest().url().protocolIsInHTTPFamily())
++        m_curlRequest->boundDataDelivery();
+     m_curlRequest->resume();
+     if (m_curlRequest->isWaitingForConnection() && m_connectionOwner && m_webPageProxyID && m_connectionNavigation)
+         m_connectionNotice.startOneShot(500_ms);
+@@ -326,7 +329,7 @@ ResourceError NetworkDataTask::downloadWriteError(const URL& url, int error)
+ 
+ #endif
+ 
+-void NetworkDataTaskCurl::curlDidReceiveData(CurlRequest&, Ref<SharedBuffer>&& buffer)
++void NetworkDataTaskCurl::curlDidReceiveData(CurlRequest& request, Ref<SharedBuffer>&& buffer)
+ {
+     Ref protectedThis { *this };
+     if (state() == State::Canceling || state() == State::Completed || (!m_client && !isDownload()))
+@@ -354,6 +357,14 @@ void NetworkDataTaskCurl::curlDidReceiveData(CurlRequest&, Ref<SharedBuffer>&& b
+         return;
+     }
+ 
++#if PLATFORM(THYLACINE)
++    if (auto receipt = request.dataReceipt()) {
++        m_client->didReceiveDataBatch(buffer.get(), receipt.releaseNonNull());
++        return;
++    }
++#else
++    UNUSED_PARAM(request);
++#endif
+     m_client->didReceiveData(buffer.get());
+ }
+ 
+diff --git a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
+index d248755170..e342f984fe 100644
+--- a/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
++++ b/Source/WebKit/NetworkProcess/curl/NetworkDataTaskCurl.h
+@@ -114,6 +114,7 @@ private:
+ #if PLATFORM(THYLACINE)
+     std::optional<WebCore::ProcessIdentifier> m_connectionOwner;
+     std::optional<WebCore::NavigationIdentifier> m_connectionNavigation;
++    const bool m_boundDataDelivery;
+     bool m_askedForConnection { false };
+     bool m_userConnection { false };
+     uint64_t m_connectionSender { 0 };
+diff --git a/Source/WebKit/Scripts/webkit/opaque_ipc_types.tracking.in b/Source/WebKit/Scripts/webkit/opaque_ipc_types.tracking.in
+index e6b36ab501..c889c827ae 100644
+--- a/Source/WebKit/Scripts/webkit/opaque_ipc_types.tracking.in
++++ b/Source/WebKit/Scripts/webkit/opaque_ipc_types.tracking.in
+@@ -418,6 +418,7 @@
+     [Legacy] MessageParam ServiceWorkerFetchTask.DidReceiveData data
+ 
+     [NotSentFromWebContent] MessageParam WebResourceLoader.DidReceiveData data
++    [NotSentFromWebContent] MessageParam WebResourceLoader.DidReceiveDataBatch data
+     [NotSentFromWebContent] MessageParam WebSWClientConnection.NotifyRecordResponseBodyChunk data
+     [NotSentFromWebContent] MessageParam GPUProcess.ConsumeAudioComponentRegistrations registrationData
+     [NotSentFromWebContent] MessageParam WebPage.UpdateAttachmentAttributes associatedElementData
+diff --git a/Source/WebKit/WebProcess/Network/WebLoaderStrategy.h b/Source/WebKit/WebProcess/Network/WebLoaderStrategy.h
+index a317b77e96..eb1ef75672 100644
+--- a/Source/WebKit/WebProcess/Network/WebLoaderStrategy.h
++++ b/Source/WebKit/WebProcess/Network/WebLoaderStrategy.h
+@@ -86,6 +86,14 @@ public:
+     void setCaptureExtraNetworkLoadMetricsEnabled(bool) final;
+ 
+     WebResourceLoader* webResourceLoaderForIdentifier(WebCore::ResourceLoaderIdentifier identifier) const { return m_webResourceLoaders.get(identifier); }
++#if PLATFORM(THYLACINE)
++    RefPtr<MainRunLoopCallbackAggregator> dataReceipt(WebCore::ResourceLoaderIdentifier identifier) const final
++    {
++        if (RefPtr loader = webResourceLoaderForIdentifier(identifier))
++            return loader->dataReceipt();
++        return nullptr;
++    }
++#endif
+     void schedulePluginStreamLoad(WebCore::LocalFrame&, WebCore::NetscapePlugInStreamLoaderClient&, WebCore::ResourceRequest&&, CompletionHandler<void(RefPtr<WebCore::NetscapePlugInStreamLoader>&&)>&&);
+ 
+     void networkProcessCrashed();
+diff --git a/Source/WebKit/WebProcess/Network/WebResourceLoader.cpp b/Source/WebKit/WebProcess/Network/WebResourceLoader.cpp
+index 92c407cd83..d255d015b3 100644
+--- a/Source/WebKit/WebProcess/Network/WebResourceLoader.cpp
++++ b/Source/WebKit/WebProcess/Network/WebResourceLoader.cpp
+@@ -59,6 +59,9 @@
+ #include <WebCore/SubstituteData.h>
+ #include <wtf/CheckedArithmetic.h>
+ #include <wtf/CompletionHandler.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/SetForScope.h>
++#endif
+ #include <wtf/PageBlock.h>
+ #include <wtf/text/MakeString.h>
+ 
+@@ -264,15 +267,29 @@ void WebResourceLoader::didReceiveResponse(ResourceResponse&& response, PrivateR
+ 
+ void WebResourceLoader::didReceiveData(IPC::SharedBufferReference&& data, uint64_t bytesTransferredOverNetwork)
+ {
++#if PLATFORM(THYLACINE)
++    didReceiveDataBatch(WTF::move(data), bytesTransferredOverNetwork, 0);
++}
++
++void WebResourceLoader::didReceiveDataBatch(IPC::SharedBufferReference&& data, uint64_t bytesTransferredOverNetwork, uint64_t batch)
++{
++#endif
+     RefPtr coreLoader = m_coreLoader;
+     LOG(Network, "(WebProcess) WebResourceLoader::didReceiveData of size %zu for '%s'", data.size(), coreLoader->url().string().latin1().data());
+     ASSERT_WITH_MESSAGE(!m_isProcessingNetworkResponse, "Network process should not send data until we've validated the response");
+ 
+     if (m_interceptController.isIntercepting(*coreLoader->identifier())) [[unlikely]] {
++#if PLATFORM(THYLACINE)
++        m_interceptController.defer(*coreLoader->identifier(), [this, protectedThis = Ref { *this }, buffer = WTF::move(data), bytesTransferredOverNetwork, batch]() mutable {
++            if (m_coreLoader)
++                didReceiveDataBatch(WTF::move(buffer), bytesTransferredOverNetwork, batch);
++        });
++#else
+         m_interceptController.defer(*coreLoader->identifier(), [this, protectedThis = Ref { *this }, buffer = WTF::move(data), bytesTransferredOverNetwork]() mutable {
+             if (m_coreLoader)
+                 didReceiveData(WTF::move(buffer), bytesTransferredOverNetwork);
+         });
++#endif
+         return;
+     }
+ 
+@@ -297,6 +314,24 @@ void WebResourceLoader::didReceiveData(IPC::SharedBufferReference&& data, uint64
+     } else
+         sharedBuffer = data.unsafeBuffer();
+ 
++#if PLATFORM(THYLACINE)
++    // Reply after dispatch on the page's main loop. A worker bridge can
++    // retain the same receipt until its own task has handled this chunk.
++    RefPtr<MainRunLoopCallbackAggregator> receipt;
++    if (batch) {
++        receipt = MainRunLoopCallbackAggregator::create([weakThis = WeakPtr { *this }, batch] {
++            RefPtr protectedThis = weakThis.get();
++            if (!protectedThis)
++                return;
++            RefPtr loader = protectedThis->m_coreLoader;
++            if (!loader || !loader->identifier())
++                return;
++            if (!protectedThis->send(Messages::NetworkResourceLoader::DidConsumeDataBatch(batch)))
++                loader->cancel(internalError(loader->request().url()));
++        });
++    }
++    SetForScope currentReceipt(m_dataReceipt, WTF::move(receipt));
++#endif
+     coreLoader->didReceiveData(sharedBuffer.releaseNonNull(), delta, DataPayloadBytes);
+ 
+ #if ENABLE(CONTENT_EXTENSIONS)
+diff --git a/Source/WebKit/WebProcess/Network/WebResourceLoader.h b/Source/WebKit/WebProcess/Network/WebResourceLoader.h
+index 0b262f936c..52ef41ad3d 100644
+--- a/Source/WebKit/WebProcess/Network/WebResourceLoader.h
++++ b/Source/WebKit/WebProcess/Network/WebResourceLoader.h
+@@ -34,6 +34,10 @@
+ #include <WebCore/PageIdentifier.h>
+ #include <WebCore/ResourceLoaderIdentifier.h>
+ #include <WebCore/ShareableResource.h>
++#if PLATFORM(THYLACINE)
++#include <wtf/CanMakeWeakPtr.h>
++#include <wtf/CallbackAggregator.h>
++#endif
+ #include <wtf/MonotonicTime.h>
+ #include <wtf/RefCounted.h>
+ #include <wtf/RefPtr.h>
+@@ -58,7 +62,11 @@ namespace WebKit {
+ 
+ enum class PrivateRelayed : bool;
+ 
+-class WebResourceLoader : public RefCounted<WebResourceLoader>, public IPC::MessageSender {
++class WebResourceLoader : public RefCounted<WebResourceLoader>, public IPC::MessageSender
++#if PLATFORM(THYLACINE)
++    , public CanMakeWeakPtr<WebResourceLoader>
++#endif
++{
+ public:
+     struct TrackingParameters {
+         WebPageProxyIdentifier webPageProxyID;
+@@ -76,6 +84,9 @@ public:
+     WebCore::ResourceLoader* resourceLoader() const { return m_coreLoader.get(); }
+ 
+     void detachFromCoreLoader();
++#if PLATFORM(THYLACINE)
++    RefPtr<MainRunLoopCallbackAggregator> dataReceipt() const { return m_dataReceipt; }
++#endif
+ 
+ private:
+     WebResourceLoader(Ref<WebCore::ResourceLoader>&&, const std::optional<TrackingParameters>&);
+@@ -88,6 +99,9 @@ private:
+     void didSendData(uint64_t bytesSent, uint64_t totalBytesToBeSent);
+     void didReceiveResponse(WebCore::ResourceResponse&&, PrivateRelayed, bool needsContinueDidReceiveResponseMessage, std::optional<WebCore::NetworkLoadMetrics>&&);
+     void didReceiveData(IPC::SharedBufferReference&& data, uint64_t bytesTransferredOverNetwork);
++#if PLATFORM(THYLACINE)
++    void didReceiveDataBatch(IPC::SharedBufferReference&&, uint64_t, uint64_t);
++#endif
+     void didFinishResourceLoad(WebCore::NetworkLoadMetrics&&);
+     void didFailResourceLoad(const WebCore::ResourceError&);
+     void didFailServiceWorkerLoad(const WebCore::ResourceError&);
+@@ -113,6 +127,9 @@ private:
+     void updateNetworkLoadMetrics(WebCore::NetworkLoadMetrics&);
+ 
+     RefPtr<WebCore::ResourceLoader> m_coreLoader;
++#if PLATFORM(THYLACINE)
++    RefPtr<MainRunLoopCallbackAggregator> m_dataReceipt;
++#endif
+     const std::optional<TrackingParameters> m_trackingParameters;
+     WebResourceInterceptController m_interceptController;
+     size_t m_numBytesReceived { 0 };
+diff --git a/Source/WebKit/WebProcess/Network/WebResourceLoader.messages.in b/Source/WebKit/WebProcess/Network/WebResourceLoader.messages.in
+index b5cff0a97a..c25e043335 100644
+--- a/Source/WebKit/WebProcess/Network/WebResourceLoader.messages.in
++++ b/Source/WebKit/WebProcess/Network/WebResourceLoader.messages.in
+@@ -30,6 +30,9 @@ messages -> WebResourceLoader {
+     DidSendData(uint64_t bytesSent, uint64_t totalBytesToBeSent)
+     DidReceiveResponse(WebCore::ResourceResponse response, enum:bool WebKit::PrivateRelayed privateRelayed, bool needsContinueDidReceiveResponseMessage, std::optional<WebCore::NetworkLoadMetrics> optionalNetworkLoadMetrics)
+     DidReceiveData(IPC::SharedBufferReference data, uint64_t bytesTransferredOverNetwork)
++#if PLATFORM(THYLACINE)
++    DidReceiveDataBatch(IPC::SharedBufferReference data, uint64_t bytesTransferredOverNetwork, uint64_t batch)
++#endif
+     DidFinishResourceLoad(WebCore::NetworkLoadMetrics networkLoadMetrics)
+     DidFailResourceLoad(WebCore::ResourceError error)
+     DidFailServiceWorkerLoad(WebCore::ResourceError error)
+-- 
+2.43.0
+

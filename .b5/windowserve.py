@@ -26,7 +26,7 @@
 #   /slowfile   two of ten million bytes, and no more       /cutfile   breaks off after 5,000 of 100,000      /odd   a kind that nobody shows
 #   /waits      never answers, and /waiting says how many still wait for that       /hoards   asks for five files of that kind when it is first touched, /hoards?alone by itself, /hoards?shuts too, and closes itself then; a long list is at its foot
 #   /takes?N[,HOW]   asks six things that nobody answers of each of N servers; HOW: sockets, or deaf (these don't hear that they shall end), or both, or asks (each needs the leave of its server first, and no server gives it), or worker (its service worker asks). Its own server holds none of them, its title counts its visits, in a frame it tells the page around it when it has asked, and a click goes to second.html
-#   /shared     may be asked for by pages of every website      /heavy?N   a file of N bytes as fast as it is taken
+#   /shared     may be asked for by pages of every website      /heavy?N   a file of N bytes as fast as it is taken      /counts?N   the same, and its bytes count
 #   /shuts?U    a click asks for the file U, and the page closes itself a moment later
 #   /slowly?MS,NAME   a file after MS      /apart   says what a shared worker told it that has to run in a process of its own      /goes?U   gives a file, and goes to U then
 #   /secret?N   for "cat" with the password "right"   /secrets   six frames of it        /leaves     a page that wants its user to stay
@@ -136,6 +136,11 @@ class Site(http.server.SimpleHTTPRequestHandler):
                 while left: left -= self.wfile.write(b'h' * min(left, 1 << 20))
             except OSError: return
             EVENTS.setdefault('heavy' + query, threading.Event()).set()
+        elif path == '/counts': # as /heavy, but its bytes count from 0 to 250 and begin anew, so that it can be told whether all of it came, and in order; /counts?N,WHICH is a file of its own
+            left = int(query.partition(',')[0]); self.send_response(200); self.send_header('Content-Type', 'text/plain'); self.send_header('Content-Disposition', 'attachment; filename="counts.txt"'); self.send_header('Content-Length', str(left)); self.end_headers(); part = bytes(range(251)) * 4096
+            try:
+                while left: now = part[:left]; self.wfile.write(now); left -= len(now)
+            except OSError: return
         elif path == '/shared': self.say(PAGE % 'shared', ('Access-Control-Allow-Origin', '*'))
         elif path == '/takes.js':
             body = f'const names = {int(query)};'.encode() + b'''
