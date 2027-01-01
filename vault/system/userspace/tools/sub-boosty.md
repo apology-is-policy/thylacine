@@ -187,26 +187,37 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   `comes` callback receives the response's worker flag alongside the length. The network process finishes registering
   the download before its run loop handles cancellation. A user close ends its waiting downloads
   (`tabHasGone`). Curl's default timeout is a minute below one byte per second.
-  `Downloads::pageEnded` marks the group that just left with a sequence number shared across tabs.
-  Retain four waits for earlier pages and four for the current page. On overflow, the earlier page
-  with the most waits that can give one up loses its oldest unanswered server request. Ties go to
-  the page that left first. Never withdraw a question to meet this target. Questions already received
-  can occupy all eight places, in which case new requests are refused. A server wait alone spares
-  the tab from sleep for 30 seconds from the request. The wait survives sleep, a crash or navigation.
-  A `data:` URL has no site even when truncated. Its maker is described by the page while present.
+  `Downloads::take` records the source tab and the engine's visit even for a prompt start.
+  A file approved before a later commit counts immediately as an earlier file, using the saved
+  address. Refuse it when four already wait, without displacing another. A `data:` URL has no
+  site even when truncated. Only a current page can be named as its maker.
+  `Downloads::pageEnded` groups earlier waits by the departing page's site, or by source tab
+  and visit where there is no site. A crash or sleep assigns groups without displacing a wait.
+  On navigation or a page's own close, reduce earlier waits to four if possible. Among groups
+  with an unanswered server, the largest group gives up its oldest unanswered request. Ties
+  go to the group with the oldest wait. Questions already put to the user can occupy all eight
+  places in the tab. A request made in front or within 30 seconds of leaving the front spares
+  the tab from sleep for 30 seconds from that request. Ordinary network transfers can survive
+  sleep. A worker can live in the page process, so a saved worker response keeps the tab awake
+  throughout `Stage::Comes`, until the writer finishes or fails.
   A failure before the question gets a line if user-initiated and a notice otherwise. A background
-  tab keeps its last file notice until it comes forward. When a page closes itself,
+  tab keeps its last file notice. A visit shorter than 500 ms from first display leaves the
+  notice with its owner. Check the tab number because a close can reuse its index. When a page closes itself,
   `Window::tabAsksToClose` carries a notice still on screen just like a kept one. Only the front
   tab can take a notice from the screen. `Tab::tellOfFile` alone sets `Until::UserActsEvenAfterClose`.
-  A new refusal at page end takes precedence. Refusing a file cancels it in both processes
+  A new refusal at page end takes precedence. Without a recipient a closing background tab
+  gives its notice to the tab in front. Refusing a file cancels it in both processes
   through `WKDownloadEnd`.
   On a page's own close the opener must have space for the transfer among its earlier files.
   `moveWaiting` changes the tab number before the opener takes the questions. A foreground close
   returns there even for a link opened behind. Without room, an empty replacement tab takes them.
   The answer belongs to `Downloads`. Moving a question preserves the edited name and restarts the pause.
   `Tab::askAboutDownload` counts earlier files separately from the page. A question moves between
-  counts once when its page ends. Silencing either group refuses only that group's waiting questions
-  and later arrivals. `Window::filesChanged` resets the earlier count and silence at its last departure.
+  counts once when its page ends. `Window::filesChanged` resets the earlier count at the last
+  departure. Before an answer can remove its record, `Downloads::silenceFiles` marks the waiting
+  records of that earlier group or the current page and returns their numbers. Already queued
+  questions for those files are refused. A mark moves with its file, refuses a later server
+  answer with a notice and makes a failure silent. New requests never inherit an earlier mark.
   A file outlives its tab once it is saved and ends with the window, which says so once before it closes.
   `Downloads::move` checks the regular file's size and syncs its writable descriptor. It reserves a free final
   name with `O_EXCL`, verifies the renamed inode and checks close. When a copy is needed, `copyAndClose` writes
@@ -224,7 +235,9 @@ as `WebKitWebProcess` or `WebKitNetworkProcess` in `argv[0]` it is a page's or t
   On the first copy of a run
   the browser follows the downloads directory like the writer and checks the entries without following
   links. It removes only old `.boosty-<decimal>` files, requiring the same owner, regular file, matching
-  inode and a nonblocking exclusive lock. A server may refuse removal. A download cross takes a press only
+  inode and a nonblocking exclusive lock. A temporary ENOLCK can leave a writer without a lock.
+  Require a modification time more than ten minutes old both before opening and after locking.
+  A server may refuse removal. A download cross takes a press only
   after the same file and cross position have been painted there for half a second (`Downloads::wasShown`).
   Any overlap with a question, finder, notice or menu restarts that pause when the cross is uncovered.
 - A tab opened only for a file closes and the tab with the link gets the question if it is still there and awake.

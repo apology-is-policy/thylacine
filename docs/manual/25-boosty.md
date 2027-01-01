@@ -160,13 +160,20 @@ a warning and leaves the window open.
 Up to four files from the current page and four from earlier pages of the
 same tab can wait for their server or for your answer. Questions already
 asked keep their places when you change pages. A minute of silence from
-the server normally ends the transfer. From the second question about
-files from earlier pages, Ctrl+Enter refuses the rest of that group without
-silencing the current page. Closing the tab ends its pending requests. If
+the server normally ends the transfer. If the tab sleeps, pending files
+keep their places. When you save a file that a website's worker is still
+making, Boosty keeps the tab awake until the transfer ends.
+
+From the second question about files from earlier pages, Ctrl+Enter refuses
+the files already waiting from that website in this tab. For pages without
+a website it applies to that visit alone. The choice follows those files
+if they move to another tab. The current page can still ask its own questions.
+Closing the tab ends its pending requests. If
 the page closes itself, the requests pass to the tab that opened it. When
 that tab cannot take them, they stay in the original tab without the page.
 A download notice still on screen when the page closes itself stays available
-in the tab that takes its place or receives its requests.
+in the tab that takes its place or receives its requests. If you pass through
+a tab in less than half a second, its download notice waits for your return.
 
 ### Give a file to a page
 

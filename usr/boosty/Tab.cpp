@@ -426,7 +426,12 @@ void Tab::tellOfFile(const String& words)
         m_fileNotice = words;
 }
 
-static constexpr auto earlierFileRefused = "You wanted no more files of earlier pages, so this one is not saved."_s;
+void Tab::keepFileNotice(const String& words)
+{
+    // A newer notice already kept for this tab takes precedence.
+    if (m_fileNotice.isNull())
+        m_fileNotice = words;
+}
 
 void Tab::askAboutDownload(Question&& question, bool samePage)
 {
@@ -435,10 +440,6 @@ void Tab::askAboutDownload(Question&& question, bool samePage)
         if (m_isPageSilenced)
             tellOfFile("You wanted no more questions from this page, so its file is not saved."_s);
         return askAboutPage(WTF::move(question));
-    }
-    if (m_earlierSilenced) {
-        tellOfFile(earlierFileRefused);
-        return question.answer({ });
     }
     question.pageEnded(++m_earlierQuestions > 1);
     ask(WTF::move(question));
@@ -449,7 +450,6 @@ void Tab::askAboutDownload(Question&& question, bool samePage)
 void Tab::takeFileQuestionsFrom(Tab& old)
 {
     Deque<Question> staying;
-    auto before = m_earlierQuestions;
     auto receive = [&](Question&& question) {
         question.pageEnded(++m_earlierQuestions > 1);
         if (m_sheet)
@@ -469,10 +469,6 @@ void Tab::takeFileQuestionsFrom(Tab& old)
             staying.append(WTF::move(question));
     }
     old.m_questions = WTF::move(staying);
-    if (m_earlierSilenced && before != m_earlierQuestions) {
-        refuseWaiting([](auto& question) { return question.isEarlierFile(); });
-        tellOfFile(earlierFileRefused);
-    }
     changed();
 }
 
@@ -563,17 +559,20 @@ void Tab::answered()
     // The answer goes out with the box, after the next question has its place.
     auto done = std::exchange(m_sheet, m_questions.isEmpty() ? nullptr : makeUnique<Sheet>(m_questions.takeFirst()));
     bool page = done->silencesPage();
-    bool earlier = done->silencesEarlierFiles();
+    if (!page && !done->silencesEarlierFiles())
+        return changed();
+
+    // The answer can remove its own record or call back into this tab.
+    // Mark the waiting group and take its numbers before giving any answer.
     if (page)
         m_isPageSilenced = true;
-    if (earlier)
-        m_earlierSilenced = true;
+    auto marked = m_client.silenceFiles(number(), page ? 0 : done->question().downloadNumber);
     changed();
-    if (page || earlier) {
-        done = nullptr;
-        refuseWaiting([earlier](auto& question) { return earlier ? question.isEarlierFile() : question.isOfPage; });
-        changed();
-    }
+    done = nullptr;
+    refuseWaiting([&](auto& question) {
+        return (page && question.isOfPage) || (question.downloadNumber && marked.contains(question.downloadNumber));
+    });
+    changed();
 }
 
 // The one that is there and those that wait, each only when it is meant. An answer may lead back here, so everything has its place before the first is given.
@@ -594,27 +593,23 @@ void Tab::refuseWaiting(const Function<bool(const Question&)>& isMeant)
 }
 
 // Nobody is there any more to whom an answer would be one. What the user is asked about a file goes on without the page that it came from.
-void Tab::dropQuestions(bool isTabGone)
+void Tab::dropQuestions(End end)
 {
-    if (isTabGone)
+    if (end == End::TabClosed)
         return refuseWaiting([](auto&) { return true; });
 
-    // A crash or sleep ends the page too, even if a replacement has
-    // yet to commit. Count surviving questions in their new group once.
-    m_client.pageEnded(*this);
+    // A crash or sleep ends the visit, but no new page needs room yet.
+    // Count each surviving question only on its first change of group.
+    m_client.pageEnded(*this, end == End::NewPage);
     m_questionsOfPage = 0;
     m_isPageSilenced = false;
-    auto before = m_earlierQuestions;
     if (m_sheet && m_sheet->question().outlivesPage && m_sheet->question().isOfPage)
         m_sheet->pageEnded(++m_earlierQuestions > 1);
     for (auto& question : m_questions) {
         if (question.outlivesPage && question.isOfPage)
             question.pageEnded(++m_earlierQuestions > 1);
     }
-    bool silenced = m_earlierSilenced;
-    if (silenced && before != m_earlierQuestions)
-        tellOfFile(earlierFileRefused);
-    refuseWaiting([silenced](auto& question) { return !question.outlivesPage || silenced; });
+    refuseWaiting([](auto& question) { return !question.outlivesPage; });
 }
 
 bool Tab::mayClose()
@@ -628,7 +623,7 @@ bool Tab::mayClose()
 
 Tab::~Tab()
 {
-    dropQuestions(true);
+    dropQuestions(End::TabClosed);
     WKPageSetFormRefusedCallback(page(), nullptr, nullptr);
     WKPageSetFoundWordsCallback(page(), nullptr, nullptr);
     WKPageSetListClient(page(), nullptr);
@@ -774,7 +769,7 @@ void Tab::endProcess(const String& words)
         return;
     if (m_hasPage && m_end.isNull() && !words.isNull())
         m_end = withWayBack(words);
-    dropQuestions();
+    dropQuestions(End::Process);
     m_isEndingProcess = true;
     WKPageTerminate(page());
     m_isEndingProcess = false;
@@ -783,6 +778,11 @@ void Tab::endProcess(const String& words)
 int Tab::processIdentifier() const
 {
     return WKPageGetProcessIdentifier(page());
+}
+
+bool Tab::wasRecentlyVisible(MonotonicTime when) const
+{
+    return m_isVisible || (m_hasBeenVisible && when - m_lastSeen < 30_s);
 }
 
 bool Tab::maySleep() const
@@ -908,7 +908,7 @@ Tab::Trouble Tab::troubleOfEnd() const
 
 void Tab::processEnded(const String& words)
 {
-    dropQuestions();
+    dropQuestions(End::Process);
     bool wasThere = m_hasPage && m_end.isNull();
     if (wasThere)
         m_end = words;
@@ -997,7 +997,7 @@ void Tab::pageCame(WKNavigationRef navigation)
     }
     ++m_pagesSoFar;
     m_cameAt = MonotonicTime::now();
-    dropQuestions();
+    dropQuestions(End::NewPage);
     m_isClosing = false;
     m_isAsleep = false;
     // What the user pressed was the page's before this one.
@@ -1142,6 +1142,8 @@ void Tab::setState(bool isVisible, bool isActive, bool hasKeys)
     if (std::exchange(m_isVisible, isVisible) != isVisible || isFirst) {
         if (!isFirst)
             m_lastSeen = MonotonicTime::now();
+        if (isVisible)
+            m_hasBeenVisible = true;
         WKViewSetVisible(m_view.get(), isVisible);
         if (isVisible && !m_fileNotice.isNull())
             tellOfFile(takeFileNotice());

@@ -805,6 +805,16 @@ The network retires them then only if no connection remains. Self-review and loc
 first connection, late grants, exit before disconnect and a conversion in flight. Main owns browser
 verification.
 
+**Earlier files, sleep and notices (T25, 2027-01-01).** A late start could count against the
+wrong page. A site could split its waits across visits and a silence could affect unrelated files.
+The engine visit follows each record. Earlier waits group by site or site-less visit. Only the
+chosen waiting records carry a refusal across a tab change. Sleep and crashes no longer evict waits.
+Background server requests cannot renew protection forever. A saved worker transfer protects its
+tab. A short visit restores the file notice and a closing tab without an opener can report to the
+front. Cleanup leaves recently written copies alone even if a lock becomes available. Self-review
+covered answer reentry, tab transfer, admission, notice ownership and lock timing. Local checks use
+focused stand-ins, the manual and build inputs. Main owns integrated browser runs.
+
 ## Remaining work (in order; BROWSER-DESIGN section 9)
 
 | Phase | What | Exit |

@@ -440,13 +440,17 @@ takes Escape to stop a load when `Tab::canStop` holds. Otherwise the page can re
 - The browser asks before saving a download. The network process writes in a shared directory and the browser moves
   the finished file to a free name in `$HOME/downloads`. Four files can wait for the current page and
   four for earlier pages of the tab, with 64 in all. Curl normally ends a transfer after a minute below
-  one byte per second. A server wait keeps the tab awake for its first 30 seconds. On overflow the page
-  with the most waits gives up its oldest unanswered request. Ties go to the page that left first.
-  Existing questions keep their places up to the tab's limit of eight. Each failure gets a line or a
-  notice. A background tab retains the last file notice. If a page closes itself, its last file
-  notice travels with its requests, whether on screen or waiting in the background.
-  Files from earlier pages have their own question count and silence until none waits.
-  A `data:` address has no site, even when shortened.
+  one byte per second. A server wait spares a tab from sleep for 30 seconds if it began in front
+  or within 30 seconds of leaving the front. Saving a worker response keeps the tab awake while
+  its bytes arrive. A crash or sleep leaves pending files in place. When a page leaves for another,
+  the website with the most waits gives up its oldest unanswered request first. Ties go to the
+  group with the oldest wait. Without a website each visit counts separately. A late start counts
+  against the earlier limit and displaces nothing. Existing questions keep their places up to eight.
+  A background tab retains the last file notice, even after a visit too short to show it for half
+  a second. If a page closes itself the notice follows the requests or goes to the returning tab.
+  Files from earlier pages have their own question count. “No more of these” follows the waiting
+  files of that website or visit, even after a change of tab. A `data:` address has no site,
+  even when shortened.
   A download cross takes a press after half a second continuously visible without a box, finder,
   notice or list over it.
   Closing a tab by hand ends its pending requests. If a page closes itself, its questions and waits move to
@@ -472,6 +476,8 @@ takes Escape to stop a load when `Tab::canStop` holds. Otherwise the page can re
   After two seconds shutdown allows a separate cleanup thread another half second. The first copy
   of the next run follows the downloads directory and checks its entries without following links for
   unlocked, regular temporary files owned by the user that match Boosty's numeric naming pattern.
+  A temporary lock failure may have left another browser writing without a lock. The sweep skips
+  anything modified in the last ten minutes.
   Files given to a page also wait for the copy to finish.
 - If a link opens a tab just for a file, the original tab gets the question if it is still awake. The empty tab closes
   only while the original tab is still there. Boosty checks again before closing it. A page that has arrived, an address

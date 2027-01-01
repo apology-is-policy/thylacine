@@ -20,6 +20,8 @@
 
 namespace Boosty {
 
+class Tab;
+
 // What a file is called whatever its sender calls it: no place in the file system, nothing that is hidden and nothing that a reader cannot see.
 String fileNameFor(const String&);
 
@@ -35,22 +37,25 @@ class Downloads final : public CanMakeWeakPtr<Downloads>, public CanMakeCheckedP
     WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(Downloads);
     WTF_MAKE_NONCOPYABLE(Downloads);
 public:
-    // A tab number accompanies the end of a wait. Only an unannounced
-    // failure needs a separate notice instead of a download line.
-    explicit Downloads(Function<void(uint64_t tab, bool lost)>&& changed);
+    // A tab number accompanies the end of a wait, with a notice if the
+    // file has no line of its own and the user needs to hear what happened.
+    explicit Downloads(Function<void(uint64_t tab, const String& notice)>&& changed);
     // What is still on its way ends here.
     ~Downloads();
 
     // Look up the current owner when the server answers. The sending page may be gone by then.
     using Ask = Function<void(uint64_t tab, bool samePage, const String& address, Question&&)>;
-    enum class Taken : uint8_t { Yes, PageFull, TabFull, WindowFull };
-    Taken take(WKDownloadRef, uint64_t tab, Ask&&);
+    enum class Taken : uint8_t { Yes, PageFull, EarlierFull, TabFull, WindowFull };
+    Taken take(WKDownloadRef, uint64_t tab, const Tab& source, Ask&&);
     size_t waitingFor(uint64_t tab) const;
     size_t waitingFromEarlierPages(uint64_t tab) const;
     bool keepsAwake(uint64_t tab) const;
     bool canTakeEarlierFiles(uint64_t tab, size_t count) const { return waitingFromEarlierPages(tab) + count <= mostOfOnePage; }
     // True if an older server wait was displaced. Questions already put to the user keep their place.
-    bool pageEnded(uint64_t tab);
+    bool pageEnded(uint64_t tab, const String& site, bool makeRoom);
+    // Zero selects the current page. Return the numbers of the files marked
+    // so the tab can refuse any of their questions already on its list.
+    Vector<uint64_t> silenceFiles(uint64_t tab, uint64_t number);
     void moveWaiting(uint64_t from, uint64_t to);
     void tabHasGone(uint64_t);
     size_t onTheirWay() const;
@@ -74,15 +79,22 @@ private:
         uint64_t tab { 0 };
         WKRetainPtr<WKDownloadRef> download;
         Ask ask;
-        // Zero for this page. The order in which pages left is unique
-        // across tabs, so a group stays together when its tab changes.
-        uint64_t earlierPage { 0 };
+        // The owner can change. Identify a site-less visit by the original
+        // tab and the engine's commit count, including a start that was late.
+        uint64_t sourceTab { 0 };
+        uint64_t visit { 0 };
+        String site { };
+        bool earlierPage { false };
+        bool silenced { false };
+        bool sparesTab { false };
+        bool fromWorker { false };
+        bool sameGroup(const File&) const;
         MonotonicTime requestedAt { MonotonicTime::now() };
         Stage stage { Stage::Asked };
         String name { };
         String trouble { };
         uint64_t written { 0 };
-        std::optional<uint64_t> length;
+        std::optional<uint64_t> length { };
     };
     struct Moved {
         String name;
@@ -102,16 +114,15 @@ private:
     void isLost(File&, bool isUsersWish);
     void answered(uint64_t number, Answer&&);
     void isComplete(File&, const String& path);
-    void cancel(File&);
-    void forget(File&, bool lost = false);
+    void cancel(File&, const String& notice = { });
+    void forget(File&, const String& notice = { });
     void makeRoom();
     IntRect rowRect(size_t) const;
     IntRect signRect(size_t) const;
 
-    Function<void(uint64_t, bool)> m_changed;
+    Function<void(uint64_t, const String&)> m_changed;
     Vector<std::unique_ptr<File>> m_files;
     uint64_t m_lastNumber { 0 };
-    uint64_t m_lastPage { 0 };
     // A file that has to be copied from one file system to another takes its time.
     const Ref<WorkQueue> m_queue;
     const Box<Copies> m_copies;
